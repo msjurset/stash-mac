@@ -26,8 +26,15 @@ struct IngredientVerificationWizardView: View {
     @State private var draftCookTime: String
     @State private var draftIngredients: [EditableIngredient]
     @State private var activeIndex: Int = 0
+    @State private var inlineEditingIndex: Int? = nil
+    @State private var inlineFocusTrigger: Int = 0
     @State private var selectedPhotoIndex: Int = 0
     @State private var zoomScale: CGFloat = 1.0
+    @State private var pinchBaseZoom: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var dragStartOffset: CGSize = .zero
+    @State private var isDraggingImage: Bool = false
+    @State private var keyMonitor: Any? = nil
     @State private var showRawTextTab: Bool = false
     @State private var syncToNotes: Bool = true
     @State private var isMaximized: Bool = false
@@ -137,11 +144,15 @@ struct IngredientVerificationWizardView: View {
             } else if photoURLs.isEmpty {
                 showRawTextTab = true
             }
+            installKeyboardMonitor()
             DispatchQueue.main.async {
                 if let sheetWindow = NSApp.keyWindow ?? NSApp.mainWindow?.attachedSheet {
                     sheetWindow.styleMask.insert(.resizable)
                 }
             }
+        }
+        .onDisappear {
+            removeKeyboardMonitor()
         }
     }
 
@@ -162,7 +173,7 @@ struct IngredientVerificationWizardView: View {
 
                     statusBadge
                 }
-                Text("Check quantities & fractions against the source scan. Spelled-out or slash fractions (e.g. \"One and one-quarter\" or \"1 1/4\") auto-format to Unicode fractions.")
+                Text("Pinch or use +/- to zoom scan, drag or use arrow keys to pan. Double-click any ingredient row to edit inline.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -275,25 +286,83 @@ struct IngredientVerificationWizardView: View {
                 let currentURL = urls[safeIdx]
 
                 VStack(spacing: 0) {
-                    // Zoomable / scrollable photo canvas
-                    ScrollView([.horizontal, .vertical]) {
-                        if let nsImg = NSImage(contentsOf: currentURL) {
-                            Image(nsImage: nsImg)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(
-                                    width: max(420, (wizardSize.width * 0.43) * zoomScale),
-                                    height: max(480, (wizardSize.height - 170) * zoomScale)
-                                )
-                                .padding(10)
-                        } else {
-                            Text("Unable to load image")
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // Pinch-to-zoom & drag/arrow-key-to-pan interactive photo canvas
+                    GeometryReader { geo in
+                        ZStack {
+                            Color.black.opacity(0.9)
+
+                            if let nsImg = NSImage(contentsOf: currentURL) {
+                                Image(nsImage: nsImg)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(
+                                        width: max(200, geo.size.width - 20),
+                                        height: max(200, geo.size.height - 20)
+                                    )
+                                    .scaleEffect(zoomScale)
+                                    .offset(x: panOffset.width, y: panOffset.height)
+                            } else {
+                                Text("Unable to load image")
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            // Clicking the image resigns any active text field so arrow keys immediately pan the photo
+                            NSApp.keyWindow?.makeFirstResponder(nil)
+                        }
+                        .onTapGesture(count: 2) {
+                            // Double-click image toggles between 1x and 2x zoom at click
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                                if zoomScale > 1.05 {
+                                    resetZoomAndPan()
+                                } else {
+                                    zoomScale = 2.0
+                                    pinchBaseZoom = 2.0
+                                }
+                            }
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 2)
+                                .onChanged { value in
+                                    if !isDraggingImage {
+                                        isDraggingImage = true
+                                        dragStartOffset = panOffset
+                                        NSApp.keyWindow?.makeFirstResponder(nil)
+                                    }
+                                    panOffset = clampPan(
+                                        CGSize(
+                                            width: dragStartOffset.width + value.translation.width,
+                                            height: dragStartOffset.height + value.translation.height
+                                        ),
+                                        in: geo.size,
+                                        scale: zoomScale
+                                    )
+                                }
+                                .onEnded { _ in
+                                    isDraggingImage = false
+                                    dragStartOffset = panOffset
+                                }
+                        )
+                        .simultaneousGesture(
+                            MagnificationGesture()
+                                .onChanged { mag in
+                                    let nextScale = min(5.0, max(1.0, pinchBaseZoom * mag))
+                                    zoomScale = nextScale
+                                    panOffset = clampPan(panOffset, in: geo.size, scale: nextScale)
+                                    dragStartOffset = panOffset
+                                }
+                                .onEnded { _ in
+                                    pinchBaseZoom = zoomScale
+                                    if zoomScale <= 1.01 {
+                                        resetZoomAndPan()
+                                    }
+                                }
+                        )
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.black.opacity(0.88))
 
                     // Bottom bar: Photo switcher + Zoom controls
                     HStack(spacing: 10) {
@@ -301,6 +370,7 @@ struct IngredientVerificationWizardView: View {
                             ForEach(0..<urls.count, id: \.self) { idx in
                                 Button {
                                     selectedPhotoIndex = idx
+                                    resetZoomAndPan()
                                 } label: {
                                     Text(idx == 0 ? "Photo 1 (Cover)" : "Photo \(idx + 1)")
                                         .font(.caption.weight(selectedPhotoIndex == idx ? .bold : .regular))
@@ -314,12 +384,16 @@ struct IngredientVerificationWizardView: View {
                                 .buttonStyle(.plain)
                                 .focusable(false)
                             }
+                        } else {
+                            Text("Pinch to zoom · Drag or ←↑↓→ to pan")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
 
                         Spacer()
 
                         Button {
-                            zoomScale = max(1.0, zoomScale - 0.35)
+                            adjustZoom(by: -0.35)
                         } label: {
                             Image(systemName: "minus.magnifyingglass")
                         }
@@ -328,23 +402,25 @@ struct IngredientVerificationWizardView: View {
                         .disabled(zoomScale <= 1.0)
                         .focusable(false)
 
-                        Text("\(Int(zoomScale * 100))%")
+                        Text("\(Int(round(zoomScale * 100)))%")
                             .font(.caption.monospacedDigit())
-                            .frame(width: 42)
+                            .frame(width: 44)
 
                         Button {
-                            zoomScale = min(3.5, zoomScale + 0.35)
+                            adjustZoom(by: 0.35)
                         } label: {
                             Image(systemName: "plus.magnifyingglass")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(zoomScale >= 3.5)
+                        .disabled(zoomScale >= 5.0)
                         .focusable(false)
 
-                        if zoomScale > 1.0 {
+                        if zoomScale > 1.0 || panOffset != .zero {
                             Button("Reset") {
-                                zoomScale = 1.0
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                                    resetZoomAndPan()
+                                }
                             }
                             .buttonStyle(.plain)
                             .font(.caption)
@@ -464,6 +540,28 @@ struct IngredientVerificationWizardView: View {
         }
     }
 
+    private func ingredientTextBinding(for index: Int) -> Binding<String> {
+        Binding(
+            get: {
+                guard index >= 0 && index < draftIngredients.count else { return "" }
+                return draftIngredients[index].text
+            },
+            set: { newValue in
+                guard index >= 0 && index < draftIngredients.count else { return }
+                // Live-format when trailing space is typed after a spelled-out or slash fraction
+                if newValue.hasSuffix(" ") {
+                    let trimmed = String(newValue.dropLast())
+                    let formatted = FractionFormatter.format(trimmed)
+                    if formatted != trimmed {
+                        draftIngredients[index].text = formatted + " "
+                        return
+                    }
+                }
+                draftIngredients[index].text = newValue
+            }
+        )
+    }
+
     private var activeIngredientSpotlight: some View {
         let current = draftIngredients[activeIndex]
         return VStack(alignment: .leading, spacing: 10) {
@@ -489,7 +587,10 @@ struct IngredientVerificationWizardView: View {
 
                 HStack(spacing: 6) {
                     Button {
-                        if activeIndex > 0 { activeIndex -= 1 }
+                        if activeIndex > 0 {
+                            inlineEditingIndex = nil
+                            activeIndex -= 1
+                        }
                     } label: {
                         Image(systemName: "chevron.up")
                     }
@@ -499,7 +600,10 @@ struct IngredientVerificationWizardView: View {
                     .focusable(false)
 
                     Button {
-                        if activeIndex + 1 < draftIngredients.count { activeIndex += 1 }
+                        if activeIndex + 1 < draftIngredients.count {
+                            inlineEditingIndex = nil
+                            activeIndex += 1
+                        }
                     } label: {
                         Image(systemName: "chevron.down")
                     }
@@ -513,28 +617,16 @@ struct IngredientVerificationWizardView: View {
             HStack(spacing: 8) {
                 FilterField(
                     placeholder: "Ingredient quantity, unit, and name…",
-                    text: Binding(
-                        get: { draftIngredients[activeIndex].text },
-                        set: { newValue in
-                            // Live-format when trailing space is typed after a spelled-out or slash fraction
-                            if newValue.hasSuffix(" ") {
-                                let trimmed = String(newValue.dropLast())
-                                let formatted = FractionFormatter.format(trimmed)
-                                if formatted != trimmed {
-                                    draftIngredients[activeIndex].text = formatted + " "
-                                    return
-                                }
-                            }
-                            draftIngredients[activeIndex].text = newValue
-                        }
-                    ),
+                    text: ingredientTextBinding(for: activeIndex),
                     onSubmit: {
+                        inlineEditingIndex = nil
                         confirmAndAdvance()
                     }
                 )
                 .font(.system(size: 15, weight: .medium))
 
                 Button {
+                    inlineEditingIndex = nil
                     confirmAndAdvance()
                 } label: {
                     HStack(spacing: 5) {
@@ -588,6 +680,8 @@ struct IngredientVerificationWizardView: View {
 
     private func ingredientRow(index: Int, item: EditableIngredient) -> some View {
         let isCurrent = index == activeIndex
+        let isInlineEditing = inlineEditingIndex == index
+
         return HStack(spacing: 10) {
             Button {
                 draftIngredients[index].text = FractionFormatter.format(draftIngredients[index].text)
@@ -610,10 +704,46 @@ struct IngredientVerificationWizardView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 22, alignment: .trailing)
 
-            Text(item.text)
-                .font(.system(size: 14, weight: isCurrent ? .semibold : .regular))
-                .foregroundStyle(item.isConfirmed ? .primary : (item.hasOCRSuspicion ? Color.orange : .primary))
+            if isInlineEditing {
+                FilterField(
+                    placeholder: "Edit ingredient…",
+                    text: ingredientTextBinding(for: index),
+                    font: .systemFont(ofSize: 14, weight: .medium),
+                    autoFocus: true,
+                    focusTrigger: inlineFocusTrigger,
+                    onSubmit: {
+                        commitInlineEdit(at: index, markVerified: true)
+                    },
+                    onKey: { key in
+                        if key == .escape {
+                            commitInlineEdit(at: index, markVerified: false)
+                            return true
+                        }
+                        return false
+                    },
+                    onEndEditing: {
+                        if inlineEditingIndex == index {
+                            commitInlineEdit(at: index, markVerified: false)
+                        }
+                    }
+                )
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                )
                 .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text(item.text)
+                    .font(.system(size: 14, weight: isCurrent ? .semibold : .regular))
+                    .foregroundStyle(item.isConfirmed ? .primary : (item.hasOCRSuspicion ? Color.orange : .primary))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
             if item.hasOCRSuspicion && !item.isConfirmed {
                 Text("Review")
@@ -625,6 +755,9 @@ struct IngredientVerificationWizardView: View {
             }
 
             Button {
+                if inlineEditingIndex == index {
+                    inlineEditingIndex = nil
+                }
                 draftIngredients.remove(at: index)
                 if activeIndex >= draftIngredients.count {
                     activeIndex = max(0, draftIngredients.count - 1)
@@ -649,9 +782,32 @@ struct IngredientVerificationWizardView: View {
                 .strokeBorder(isCurrent ? Color.orange : (item.hasOCRSuspicion && !item.isConfirmed ? Color.orange.opacity(0.45) : Color.clear), lineWidth: isCurrent ? 1.5 : 1)
         )
         .contentShape(Rectangle())
-        .onTapGesture {
+        .onTapGesture(count: 2) {
+            activeIndex = index
+            inlineEditingIndex = index
+            inlineFocusTrigger += 1
+        }
+        .onTapGesture(count: 1) {
+            if inlineEditingIndex != index {
+                inlineEditingIndex = nil
+            }
             activeIndex = index
         }
+    }
+
+    private func commitInlineEdit(at index: Int, markVerified: Bool) {
+        guard index >= 0 && index < draftIngredients.count else {
+            inlineEditingIndex = nil
+            return
+        }
+        let formatted = FractionFormatter.format(draftIngredients[index].text)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        draftIngredients[index].text = formatted
+        if markVerified {
+            draftIngredients[index].isConfirmed = true
+            draftIngredients[index].hasOCRSuspicion = false
+        }
+        inlineEditingIndex = nil
     }
 
     // MARK: - Footer
@@ -675,6 +831,123 @@ struct IngredientVerificationWizardView: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    // MARK: - Zoom, Pan & Arrow-Key Monitor
+
+    private func resetZoomAndPan() {
+        zoomScale = 1.0
+        pinchBaseZoom = 1.0
+        panOffset = .zero
+        dragStartOffset = .zero
+    }
+
+    private func adjustZoom(by delta: CGFloat) {
+        let next = min(5.0, max(1.0, zoomScale + delta))
+        withAnimation(.easeInOut(duration: 0.16)) {
+            zoomScale = next
+            pinchBaseZoom = next
+            if next <= 1.01 {
+                panOffset = .zero
+                dragStartOffset = .zero
+            } else {
+                let paneSize = CGSize(width: wizardSize.width * 0.46, height: wizardSize.height - 150)
+                panOffset = clampPan(panOffset, in: paneSize, scale: next)
+                dragStartOffset = panOffset
+            }
+        }
+    }
+
+    private func panImage(dx: CGFloat, dy: CGFloat) {
+        let paneSize = CGSize(width: wizardSize.width * 0.46, height: wizardSize.height - 150)
+        // If at 1.0x zoom and user presses an arrow key to pan, auto-bump to 1.6x so panning is immediately useful
+        let effectiveScale: CGFloat
+        if zoomScale <= 1.01 {
+            effectiveScale = 1.6
+            zoomScale = 1.6
+            pinchBaseZoom = 1.6
+        } else {
+            effectiveScale = zoomScale
+        }
+        withAnimation(.easeOut(duration: 0.12)) {
+            panOffset = clampPan(
+                CGSize(width: panOffset.width + dx, height: panOffset.height + dy),
+                in: paneSize,
+                scale: effectiveScale
+            )
+            dragStartOffset = panOffset
+        }
+    }
+
+    private func clampPan(_ proposed: CGSize, in containerSize: CGSize, scale: CGFloat) -> CGSize {
+        guard scale > 1.0 else { return .zero }
+        let maxX = max(40, (containerSize.width * (scale - 1.0)) * 0.58)
+        let maxY = max(40, (containerSize.height * (scale - 1.0)) * 0.58)
+        return CGSize(
+            width: min(maxX, max(-maxX, proposed.width)),
+            height: min(maxY, max(-maxY, proposed.height))
+        )
+    }
+
+    private func installKeyboardMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let isEditingText: Bool = MainActor.assumeIsolated {
+                guard let responder = NSApp.keyWindow?.firstResponder else { return false }
+                return responder is NSTextView || responder is NSTextField
+            }
+            if isEditingText {
+                if event.keyCode == 53 { // Escape resigns first responder from text input so arrow keys can pan
+                    MainActor.assumeIsolated {
+                        inlineEditingIndex = nil
+                        _ = NSApp.keyWindow?.makeFirstResponder(nil)
+                    }
+                    return nil
+                }
+                return event
+            }
+
+            let step: CGFloat = event.modifierFlags.contains(.shift) ? 130 : 65
+            switch event.keyCode {
+            case 123: // Left arrow -> pan image left (move viewport left / offset right)
+                MainActor.assumeIsolated { panImage(dx: step, dy: 0) }
+                return nil
+            case 124: // Right arrow -> pan image right
+                MainActor.assumeIsolated { panImage(dx: -step, dy: 0) }
+                return nil
+            case 126: // Up arrow -> pan image up
+                MainActor.assumeIsolated { panImage(dx: 0, dy: step) }
+                return nil
+            case 125: // Down arrow -> pan image down
+                MainActor.assumeIsolated { panImage(dx: 0, dy: -step) }
+                return nil
+            case 24, 69: // '+' / '=' -> zoom in
+                MainActor.assumeIsolated { adjustZoom(by: 0.35) }
+                return nil
+            case 27, 78: // '-' -> zoom out
+                MainActor.assumeIsolated { adjustZoom(by: -0.35) }
+                return nil
+            case 29, 82: // '0' -> reset zoom & pan
+                MainActor.assumeIsolated {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        resetZoomAndPan()
+                    }
+                }
+                return nil
+            case 53: // Escape -> close wizard
+                MainActor.assumeIsolated { dismiss() }
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private func removeKeyboardMonitor() {
+        if let m = keyMonitor {
+            NSEvent.removeMonitor(m)
+            keyMonitor = nil
+        }
     }
 
     // MARK: - Actions & Heuristics
@@ -722,6 +995,8 @@ struct IngredientVerificationWizardView: View {
         let newIng = EditableIngredient(text: "", section: nil, isConfirmed: false, hasOCRSuspicion: false)
         draftIngredients.append(newIng)
         activeIndex = draftIngredients.count - 1
+        inlineEditingIndex = activeIndex
+        inlineFocusTrigger += 1
     }
 
     private func commitVerifiedRecipe() {
