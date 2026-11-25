@@ -87,7 +87,11 @@ struct NotesView: View {
                             )
                             .onTapGesture(count: 2) {
                                 store.markSeen(itemID)
-                                openEditor()
+                                focusCursor = 0
+                                isExpanded = true
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    isFocused = true
+                                }
                             }
                             .onTapGesture(count: 1) {
                                 store.markSeen(itemID)
@@ -164,7 +168,7 @@ struct NotesView: View {
                         initialFocusCursor: focusCursor ?? (editedText as NSString).length,
                         onDoubleClickWhitespace: openEditor
                     )
-                    .frame(minHeight: isExpanded ? 350 : 150, maxHeight: isExpanded ? nil : 350)
+                    .frame(minHeight: isExpanded ? 360 : 180, maxHeight: isExpanded ? 520 : 350)
                     .background(isFocused ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.04))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .overlay(
@@ -299,7 +303,7 @@ struct NotesView: View {
                     .padding(.top, text.isEmpty ? 0 : 4)
                 }
             }
-            .popover(isPresented: $showEditor, arrowEdge: .top) {
+            .sheet(isPresented: $showEditor) {
                 editorPopover
             }
         }
@@ -384,9 +388,12 @@ struct NotesView: View {
                 Text("Edit Notes")
                     .font(.headline)
                 Spacer()
-                Text("Click away to save")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Button("Done") {
+                    showEditor = false
+                }
+                .keyboardShortcut(.defaultAction)
+                .controlSize(.small)
+                .focusable(false)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -399,7 +406,7 @@ struct NotesView: View {
             })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 780, height: 520)
+        .frame(minWidth: 780, idealWidth: 840, minHeight: 540, idealHeight: 620)
         .background(Color(nsColor: .textBackgroundColor))
         .onDisappear {
             if let editID = editingItemID, editedText != originalText {
@@ -443,7 +450,7 @@ private struct NotesTextEditor: View {
             textContainerInset: NSSize(width: 12, height: 12),
             drawsBackground: false,
             monospaced: true,
-            initialFocusCursor: (text as NSString).length
+            initialFocusCursor: 0
         )
     }
 }

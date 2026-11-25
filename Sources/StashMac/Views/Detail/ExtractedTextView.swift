@@ -141,7 +141,7 @@ struct ExtractedTextView: View {
                             )
                         }
                     }
-                    .popover(isPresented: $showEditor, arrowEdge: .top) {
+                    .sheet(isPresented: $showEditor) {
                         editorPopover
                     }
 
@@ -213,15 +213,18 @@ struct ExtractedTextView: View {
             // the left title and right controls' sizes — a plain
             // HStack with Spacers would only center between them.
             ZStack {
-                Text("Click away to save")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 HStack {
                     Text(editorTitle)
                         .font(.headline)
                     Spacer()
                     VimActivateButton(controller: popoverVimController)
                     VimModeBadge(controller: popoverVimController)
+                    Button("Done") {
+                        showEditor = false
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .controlSize(.small)
+                    .focusable(false)
                 }
             }
             .padding(.horizontal, 14)
@@ -236,11 +239,11 @@ struct ExtractedTextView: View {
                 textContainerInset: NSSize(width: 12, height: 12),
                 drawsBackground: false,
                 monospaced: true,
-                initialFocusCursor: (editedText as NSString).length
+                initialFocusCursor: 0
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 780, height: 520)
+        .frame(minWidth: 780, idealWidth: 840, minHeight: 540, idealHeight: 620)
         .background(Color(nsColor: .textBackgroundColor))
     }
 }

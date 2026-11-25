@@ -131,6 +131,9 @@ struct VimHostEditor: NSViewRepresentable {
             if let tc = tv.textContainer, tc.containerSize.width != contentWidth {
                 tc.containerSize = NSSize(width: contentWidth, height: .greatestFiniteMagnitude)
             }
+            if let tc = tv.textContainer {
+                tv.layoutManager?.ensureLayout(for: tc)
+            }
             let layoutHeight = tv.layoutManager?.usedRect(for: tv.textContainer!).height ?? 0
             let targetHeight = max(contentHeight, layoutHeight + tv.textContainerInset.height * 2)
             if tv.frame.size.height != targetHeight {
@@ -145,6 +148,14 @@ struct VimHostEditor: NSViewRepresentable {
             context.coordinator.updatingFromBinding = true
             tv.string = text
             tv.textStorage?.edited(.editedCharacters, range: NSRange(location: 0, length: 0), changeInLength: 0)
+            if let tc = tv.textContainer {
+                tv.layoutManager?.ensureLayout(for: tc)
+                let layoutHeight = tv.layoutManager?.usedRect(for: tc).height ?? 0
+                let targetHeight = max(contentHeight, layoutHeight + tv.textContainerInset.height * 2)
+                if tv.frame.size.height != targetHeight {
+                    tv.frame.size.height = targetHeight
+                }
+            }
             context.coordinator.updatingFromBinding = false
         }
 
@@ -559,6 +570,9 @@ class VimEditorScrollView: NSScrollView {
         }
         if let container = tv.textContainer, container.containerSize.width != contentWidth {
             container.containerSize = NSSize(width: contentWidth, height: .greatestFiniteMagnitude)
+        }
+        if let tc = tv.textContainer {
+            tv.layoutManager?.ensureLayout(for: tc)
         }
         let layoutHeight = tv.layoutManager?.usedRect(for: tv.textContainer!).height ?? 0
         let targetHeight = max(contentHeight, layoutHeight + tv.textContainerInset.height * 2)
