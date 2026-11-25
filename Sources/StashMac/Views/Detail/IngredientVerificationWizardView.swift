@@ -309,20 +309,14 @@ struct IngredientVerificationWizardView: View {
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
                         .contentShape(Rectangle())
-                        .onTapGesture {
+                        .onTapGesture(count: 2) { location in
+                            // Step zoom centered on the clicked point up to max (5.0x), then reset to 1.0x
+                            NSApp.keyWindow?.makeFirstResponder(nil)
+                            doubleClickZoom(at: location, in: geo.size)
+                        }
+                        .onTapGesture(count: 1) {
                             // Clicking the image resigns any active text field so arrow keys immediately pan the photo
                             NSApp.keyWindow?.makeFirstResponder(nil)
-                        }
-                        .onTapGesture(count: 2) {
-                            // Double-click image toggles between 1x and 2x zoom at click
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
-                                if zoomScale > 1.05 {
-                                    resetZoomAndPan()
-                                } else {
-                                    zoomScale = 2.0
-                                    pinchBaseZoom = 2.0
-                                }
-                            }
                         }
                         .gesture(
                             DragGesture(minimumDistance: 2)
@@ -840,6 +834,49 @@ struct IngredientVerificationWizardView: View {
         pinchBaseZoom = 1.0
         panOffset = .zero
         dragStartOffset = .zero
+    }
+
+    private func doubleClickZoom(at clickLocation: CGPoint, in containerSize: CGSize) {
+        let maxZoom: CGFloat = 5.0
+        if zoomScale >= maxZoom - 0.05 {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                resetZoomAndPan()
+            }
+            return
+        }
+
+        let nextScale: CGFloat
+        if zoomScale < 1.8 {
+            nextScale = 2.0
+        } else if zoomScale < 3.1 {
+            nextScale = 3.4
+        } else {
+            nextScale = maxZoom
+        }
+
+        // Keep the clicked image point anchored under the cursor while zooming in,
+        // and shift smoothly toward the center of the viewport so the target region is easy to read.
+        let centerX = containerSize.width * 0.5
+        let centerY = containerSize.height * 0.5
+        let clickDX = clickLocation.x - centerX
+        let clickDY = clickLocation.y - centerY
+
+        // Unscaled offset of the clicked point relative to the image center:
+        let imagePointX = (clickDX - panOffset.width) / max(1.0, zoomScale)
+        let imagePointY = (clickDY - panOffset.height) / max(1.0, zoomScale)
+
+        // Center the clicked image point in the viewport at `nextScale`:
+        let proposedOffset = CGSize(
+            width: -imagePointX * nextScale,
+            height: -imagePointY * nextScale
+        )
+
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+            zoomScale = nextScale
+            pinchBaseZoom = nextScale
+            panOffset = clampPan(proposedOffset, in: containerSize, scale: nextScale)
+            dragStartOffset = panOffset
+        }
     }
 
     private func adjustZoom(by delta: CGFloat) {
