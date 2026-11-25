@@ -1266,6 +1266,19 @@ struct ItemListView: View {
                         _ = await store.extractRecipeForItem(item, prefs: aiPrefs)
                     }
                 }
+                if item.recipe != nil {
+                    Button("Verify Recipe Ingredients…") {
+                        store.selectedItems = [rightClickedID]
+                        store.selectedItemID = rightClickedID
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            NotificationCenter.default.post(
+                                name: .stashOpenVerifyIngredients,
+                                object: nil,
+                                userInfo: ["itemID": rightClickedID]
+                            )
+                        }
+                    }
+                }
             }
             // Per-item thumbnail action — branch on type so the
             // right verb shows up. Skipped entirely for snippet /

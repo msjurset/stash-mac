@@ -338,4 +338,6 @@ extension Notification.Name {
     static let stashOpenAddCollection = Notification.Name("stash.openAddCollection")
     /// Posted by Global Search quick actions to open the Edit Item sheet.
     static let stashOpenEditItem = Notification.Name("stash.openEditItem")
+    /// Posted when clicking a recipe verification badge to select the item and open the Ingredient Verification Wizard.
+    static let stashOpenVerifyIngredients = Notification.Name("stash.openVerifyIngredients")
 }

@@ -43,6 +43,41 @@ struct ItemTile: View {
             .overlay(typeBadge, alignment: .topLeading)
             .overlay(
                 Group {
+                    if let recipe = item.recipe {
+                        Image(systemName: recipe.isVerified ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(recipe.isVerified ? Color.green : Color.orange)
+                            .padding(5)
+                            .background(.black.opacity(0.6), in: Circle())
+                            .padding(6)
+                            .contentShape(Circle())
+                            .onHover { hovering in
+                                if hovering {
+                                    NSCursor.pointingHand.push()
+                                } else {
+                                    NSCursor.pop()
+                                }
+                            }
+                            .highPriorityGesture(
+                                TapGesture().onEnded {
+                                    store.selectedItems = [item.id]
+                                    store.selectedItemID = item.id
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                        NotificationCenter.default.post(
+                                            name: .stashOpenVerifyIngredients,
+                                            object: nil,
+                                            userInfo: ["itemID": item.id]
+                                        )
+                                    }
+                                }
+                            )
+                            .help(recipe.isVerified ? "Ingredients verified — click to open Verification Wizard" : "Ingredients unverified — click to open Verification Wizard")
+                    }
+                },
+                alignment: .topTrailing
+            )
+            .overlay(
+                Group {
                     if let files = item.files, !files.isEmpty {
                         Image(systemName: "square.on.square.fill")
                             .font(.body)

@@ -559,6 +559,15 @@ struct ItemDetailView: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .stashOpenVerifyIngredients)) { note in
+            let targetID = note.userInfo?["itemID"] as? String
+            if targetID == nil || targetID == item.id {
+                if item.recipe != nil {
+                    showRecipeCardPopover = false
+                    showIngredientVerificationWizard = true
+                }
+            }
+        }
         .dropDestination(for: String.self) { items, _ in
             let rawIds = items.flatMap { $0.split(separator: ",").map(String.init) }
             let filteredIds = rawIds.filter { id in

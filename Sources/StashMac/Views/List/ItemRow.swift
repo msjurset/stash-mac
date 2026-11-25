@@ -54,11 +54,34 @@ struct ItemRow: View {
                         .font(.body)
                         .fontWeight(isUnseen ? .bold : .regular)
                         .foregroundStyle(isUnseen ? .blue : .primary)
+                        .allowsHitTesting(false)
                     if let recipe = item.recipe {
                         Image(systemName: recipe.isVerified ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                             .font(.caption2)
                             .foregroundStyle(recipe.isVerified ? Color.green : Color.orange)
-                            .help(recipe.isVerified ? "Recipe ingredients verified" : "Recipe ingredients unverified")
+                            .padding(3)
+                            .contentShape(Rectangle())
+                            .onHover { hovering in
+                                if hovering {
+                                    NSCursor.pointingHand.push()
+                                } else {
+                                    NSCursor.pop()
+                                }
+                            }
+                            .highPriorityGesture(
+                                TapGesture().onEnded {
+                                    store.selectedItems = [item.id]
+                                    store.selectedItemID = item.id
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                        NotificationCenter.default.post(
+                                            name: .stashOpenVerifyIngredients,
+                                            object: nil,
+                                            userInfo: ["itemID": item.id]
+                                        )
+                                    }
+                                }
+                            )
+                            .help(recipe.isVerified ? "Ingredients verified — click to open Verification Wizard" : "Ingredients unverified — click to open Verification Wizard")
                     }
                     // In-flight identify indicator. Reads from the
                     // store's identifyingItemIDs set — populated when
@@ -71,6 +94,7 @@ struct ItemRow: View {
                             .controlSize(.small)
                             .scaleEffect(0.7)
                             .frame(width: 12, height: 12)
+                            .allowsHitTesting(false)
                     }
                 }
 
@@ -112,6 +136,7 @@ struct ItemRow: View {
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
+                .allowsHitTesting(false)
                 
                 if let tags = item.tags, !tags.isEmpty {
                     Text(tags.map { "#\($0.name)" }.joined(separator: " "))
@@ -119,9 +144,9 @@ struct ItemRow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .allowsHitTesting(false)
                 }
             }
-            .allowsHitTesting(false)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 2)
