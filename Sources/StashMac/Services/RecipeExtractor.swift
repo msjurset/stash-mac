@@ -177,8 +177,10 @@ enum RecipeExtractor {
                     currentSubSection = cleanHeaderCandidate
                     continue
                 }
-                let itemText = line.replacingOccurrences(of: #"^(?:[-*•▪◦▢]|\[\s*[xX]?\s*\])\s*"#, with: "", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let itemText = FractionFormatter.format(
+                    line.replacingOccurrences(of: #"^(?:[-*•▪◦▢]|\[\s*[xX]?\s*\])\s*"#, with: "", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                )
                 if !itemText.isEmpty && itemText.count < 200 {
                     ingredients.append(RecipeIngredient(text: itemText, section: currentSubSection))
                 }
@@ -189,8 +191,10 @@ enum RecipeExtractor {
                     currentSubSection = cleanHeaderCandidate
                     continue
                 }
-                let stepText = stripStepNumberPrefix(
-                    line.replacingOccurrences(of: #"^[-*•▪◦▢]\s*"#, with: "", options: .regularExpression)
+                let stepText = FractionFormatter.format(
+                    stripStepNumberPrefix(
+                        line.replacingOccurrences(of: #"^[-*•▪◦▢]\s*"#, with: "", options: .regularExpression)
+                    )
                 )
                 if !stepText.isEmpty {
                     instructionStrings.append((text: stepText, section: currentSubSection))

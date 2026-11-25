@@ -32,6 +32,7 @@ struct ItemDetailView: View {
     @State private var titleDraft = ""
     @State private var showRecipeCardPopover = false
     @State private var showCookingWizard = false
+    @State private var showIngredientVerificationWizard = false
     @State private var isExtractingRecipe = false
 
     private var pinnedViews: PinnedScrollableViews {
@@ -549,6 +550,15 @@ struct ItemDetailView: View {
                 }
             }
         }
+        .sheet(isPresented: $showIngredientVerificationWizard) {
+            if let recipe = item.recipe {
+                IngredientVerificationWizardView(item: item, recipe: recipe) { verifiedRecipe, syncToNotes in
+                    Task {
+                        await store.saveVerifiedRecipe(verifiedRecipe, for: item, syncToNotes: syncToNotes)
+                    }
+                }
+            }
+        }
         .dropDestination(for: String.self) { items, _ in
             let rawIds = items.flatMap { $0.split(separator: ",").map(String.init) }
             let filteredIds = rawIds.filter { id in
@@ -707,6 +717,8 @@ struct ItemDetailView: View {
                     .font(.callout)
                     .foregroundStyle(.primary)
 
+                recipeVerificationBadge(recipe: recipe)
+
                 if let prep = recipe.prepTime, !prep.isEmpty {
                     recipePill("Prep: \(prep)")
                 }
@@ -745,6 +757,12 @@ struct ItemDetailView: View {
                                 showCookingWizard = true
                             }
                         },
+                        onVerifyIngredients: {
+                            showRecipeCardPopover = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                                showIngredientVerificationWizard = true
+                            }
+                        },
                         onClose: {
                             showRecipeCardPopover = false
                         }
@@ -761,6 +779,18 @@ struct ItemDetailView: View {
                     .controlSize(.small)
                     .focusable(false)
                 }
+
+                Button {
+                    showIngredientVerificationWizard = true
+                } label: {
+                    Label(
+                        recipe.isVerified ? "Verify Ingredients" : "Verify Ingredients…",
+                        systemImage: recipe.isVerified ? "checkmark.seal.fill" : "checklist.checked"
+                    )
+                }
+                .controlSize(.small)
+                .focusable(false)
+                .help("Open side-by-side Ingredient Verification Wizard to check quantities and fractions against the scan")
 
                 Button {
                     isExtractingRecipe = true
@@ -781,6 +811,43 @@ struct ItemDetailView: View {
                 .help("Re-extract Recipe")
             }
         }
+    }
+
+    @ViewBuilder
+    private func recipeVerificationBadge(recipe: RecipeData) -> some View {
+        Button {
+            showIngredientVerificationWizard = true
+        } label: {
+            if recipe.isVerified {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("Verified")
+                        .font(.caption2.weight(.semibold))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color.green.opacity(0.18), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.green.opacity(0.45), lineWidth: 1))
+                .foregroundStyle(.green)
+            } else {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("Unverified")
+                        .font(.caption2.weight(.semibold))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color.orange.opacity(0.18), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 1))
+                .foregroundStyle(.orange)
+            }
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .pointingHandCursor()
+        .help(recipe.isVerified ? "Ingredients verified — click to re-verify or edit" : "Ingredients not yet verified — click to launch Ingredient Verification Wizard")
     }
 
     private func recipePill(_ text: String) -> some View {

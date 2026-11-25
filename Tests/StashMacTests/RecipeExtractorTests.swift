@@ -698,5 +698,15 @@ import Testing
     #expect(extracted == nil)
 }
 
+@Test func testFractionFormatterSpelledOutAndASCIIAndOCRGlitches() {
+    #expect(FractionFormatter.format("One and one-quarter teaspoons ground cinnamon") == "1 ¼ teaspoons ground cinnamon")
+    #expect(FractionFormatter.format("two and a half cups chicken broth") == "2 ½ cups chicken broth")
+    #expect(FractionFormatter.format("three-quarters teaspoon ground allspice") == "¾ teaspoon ground allspice")
+    #expect(FractionFormatter.format("1 1/4 cups flour") == "1 ¼ cups flour")
+    #expect(FractionFormatter.format("3/4 tsp salt") == "¾ tsp salt")
+    #expect(FractionFormatter.format("1/% tablespoons chili powder") == "1 ½ tablespoons chili powder")
+    #expect(FractionFormatter.format("V2 teaspoon salt") == "½ teaspoon salt")
+}
+
 
 

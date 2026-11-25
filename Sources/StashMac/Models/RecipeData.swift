@@ -18,6 +18,12 @@ struct RecipeData: Codable, Equatable, Hashable {
     var instructions: [RecipeInstruction]
     var nutrition: [String: String]?
     var cookHistory: [RecipeCookEntry]
+    var verifiedAt: String?
+
+    var isVerified: Bool {
+        guard let v = verifiedAt?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !v.isEmpty
+    }
 
     enum CodingKeys: String, CodingKey {
         case title
@@ -35,6 +41,7 @@ struct RecipeData: Codable, Equatable, Hashable {
         case instructions
         case nutrition
         case cookHistory
+        case verifiedAt
     }
 
     init(
@@ -52,7 +59,8 @@ struct RecipeData: Codable, Equatable, Hashable {
         ingredients: [RecipeIngredient] = [],
         instructions: [RecipeInstruction] = [],
         nutrition: [String: String]? = nil,
-        cookHistory: [RecipeCookEntry] = []
+        cookHistory: [RecipeCookEntry] = [],
+        verifiedAt: String? = nil
     ) {
         self.title = title
         self.description = description
@@ -69,6 +77,7 @@ struct RecipeData: Codable, Equatable, Hashable {
         self.instructions = instructions
         self.nutrition = nutrition
         self.cookHistory = cookHistory
+        self.verifiedAt = verifiedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -95,6 +104,7 @@ struct RecipeData: Codable, Equatable, Hashable {
         }
         self.nutrition = try? container.decodeIfPresent([String: String].self, forKey: .nutrition)
         self.cookHistory = (try? container.decodeIfPresent([RecipeCookEntry].self, forKey: .cookHistory)) ?? []
+        self.verifiedAt = try? container.decodeIfPresent(String.self, forKey: .verifiedAt)
     }
 
     /// Formats ingredients into a clean, plaintext list suitable for clipboard export.

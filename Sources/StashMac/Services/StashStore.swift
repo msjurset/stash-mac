@@ -1365,7 +1365,7 @@ final class StashStore {
     }
 
     /// Attaches structured recipe metadata to an item and ensures it is tagged #recipe.
-    func saveRecipe(_ recipe: RecipeData, for itemID: String, extraTags: [String] = [], collection: String? = nil) async {
+    func saveRecipe(_ recipe: RecipeData, for itemID: String, extraTags: [String] = [], collection: String? = nil, updatedNote: String? = nil) async {
         do {
             let enc = JSONEncoder()
             let data = try enc.encode(["recipe": recipe])
@@ -1377,12 +1377,71 @@ final class StashStore {
             try await editItem(
                 id: itemID,
                 title: recipe.title.isEmpty ? nil : recipe.title,
+                note: updatedNote,
                 addTags: allTags,
                 collection: collection,
                 metadataJSON: metaStr
             )
         } catch {
             await MainActor.run { self.error = "Failed to save recipe: \(error.localizedDescription)" }
+        }
+    }
+
+    /// Saves a verified recipe from `IngredientVerificationWizardView`, optionally syncing
+    /// the clean, fraction-formatted recipe back to the item's `notes`.
+    func saveVerifiedRecipe(_ recipe: RecipeData, for item: StashItem, syncToNotes: Bool) async {
+        var updatedNote: String? = nil
+        if syncToNotes {
+            var lines: [String] = []
+            if let desc = recipe.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+                lines.append(desc)
+            }
+            if let prep = recipe.prepTime, !prep.isEmpty {
+                lines.append("Prep Time: \(prep)")
+            }
+            if let cook = recipe.cookTime, !cook.isEmpty {
+                lines.append("Cook Time: \(cook)")
+            }
+            if let total = recipe.totalTime, !total.isEmpty {
+                lines.append("Total Time: \(total)")
+            }
+            if let yld = recipe.yield, !yld.isEmpty {
+                lines.append("Servings: \(yld)")
+            }
+            if !lines.isEmpty {
+                lines.append("")
+            }
+            lines.append("Ingredients:")
+            var currentSec: String? = nil
+            for ing in recipe.ingredients {
+                if let sec = ing.section?.trimmingCharacters(in: .whitespacesAndNewlines), !sec.isEmpty, sec != currentSec {
+                    currentSec = sec
+                    lines.append("\(sec):")
+                }
+                lines.append("- \(ing.text)")
+            }
+            if !recipe.instructions.isEmpty {
+                lines.append("")
+                lines.append("Instructions:")
+                var instSec: String? = nil
+                for (idx, step) in recipe.instructions.enumerated() {
+                    if let sec = step.section?.trimmingCharacters(in: .whitespacesAndNewlines), !sec.isEmpty, sec != instSec {
+                        instSec = sec
+                        lines.append("\(sec):")
+                    }
+                    let num = step.stepNumber > 0 ? step.stepNumber : (idx + 1)
+                    if let t = step.displayTitle, !t.isEmpty {
+                        lines.append("\(num). \(t): \(step.text)")
+                    } else {
+                        lines.append("\(num). \(step.text)")
+                    }
+                }
+            }
+            updatedNote = lines.joined(separator: "\n")
+        }
+        await saveRecipe(recipe, for: item.id, updatedNote: updatedNote)
+        await MainActor.run {
+            self.flashMessage = "Ingredients verified ✓"
         }
     }
 
@@ -1475,6 +1534,7 @@ final class StashStore {
         defer { identifyingItemIDs.remove(item.id) }
 
         let existingCookHistory = item.recipe?.cookHistory ?? []
+        let existingVerifiedAt = item.recipe?.verifiedAt
 
         // 1. Try deterministic URL extraction if the item has a URL
         if let urlStr = item.url, !urlStr.isEmpty, let u = URL(string: urlStr) {
@@ -1482,6 +1542,7 @@ final class StashStore {
                 if recipe.cookHistory.isEmpty && !existingCookHistory.isEmpty {
                     recipe.cookHistory = existingCookHistory
                 }
+                recipe.verifiedAt = existingVerifiedAt
                 await saveRecipe(recipe, for: item.id)
                 if item.thumbnailPath == nil, let imgURL = recipe.imageURL, !imgURL.isEmpty {
                     _ = try? await cli.thumbnailSet(id: item.id, url: imgURL)

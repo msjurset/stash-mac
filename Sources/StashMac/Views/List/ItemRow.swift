@@ -54,6 +54,12 @@ struct ItemRow: View {
                         .font(.body)
                         .fontWeight(isUnseen ? .bold : .regular)
                         .foregroundStyle(isUnseen ? .blue : .primary)
+                    if let recipe = item.recipe {
+                        Image(systemName: recipe.isVerified ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(recipe.isVerified ? Color.green : Color.orange)
+                            .help(recipe.isVerified ? "Recipe ingredients verified" : "Recipe ingredients unverified")
+                    }
                     // In-flight identify indicator. Reads from the
                     // store's identifyingItemIDs set — populated when
                     // right-click → Identify with X fires, cleared on

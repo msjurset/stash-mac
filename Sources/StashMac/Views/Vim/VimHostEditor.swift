@@ -223,6 +223,22 @@ struct VimHostEditor: NSViewRepresentable {
                     tv.didChangeText()
                     tv.setSelectedRange(NSRange(location: cursor - 1, length: 0))
                 }
+            } else if cursor >= 4 {
+                // Auto-format completed spelled-out or ASCII fractions when followed by space or newline
+                // (e.g. "One and one-quarter " -> "1 ¼ ", "1 1/4 " -> "1 ¼ ", "3/4 " -> "¾ ").
+                let lastChar = ns.character(at: cursor - 1)
+                if lastChar == 0x20 || lastChar == 0x0A {
+                    if let (replaceRange, formatted) = FractionFormatter.liveReplacementBeforeWhitespace(in: ns, whitespaceIndex: cursor - 1) {
+                        updatingFromBinding = true
+                        if tv.shouldChangeText(in: replaceRange, replacementString: formatted) {
+                            tv.textStorage?.replaceCharacters(in: replaceRange, with: formatted)
+                            tv.didChangeText()
+                            let delta = (formatted as NSString).length - replaceRange.length
+                            tv.setSelectedRange(NSRange(location: max(0, cursor + delta), length: 0))
+                        }
+                        updatingFromBinding = false
+                    }
+                }
             }
 
             parent.text = tv.string

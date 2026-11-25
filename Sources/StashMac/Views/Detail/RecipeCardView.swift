@@ -12,6 +12,7 @@ struct RecipeCardView: View {
     let item: StashItem
     let recipe: RecipeData
     var onStartCooking: () -> Void
+    var onVerifyIngredients: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
 
     @State private var checkedIngredients: Set<String> = []
@@ -99,6 +100,24 @@ struct RecipeCardView: View {
                                 .font(.system(size: 10, weight: .semibold))
                                 .kerning(0.5)
                                 .foregroundStyle(.secondary)
+                        }
+                        if let onVerifyIngredients {
+                            Button(action: onVerifyIngredients) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: recipe.isVerified ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text(recipe.isVerified ? "VERIFIED" : "UNVERIFIED · CLICK TO VERIFY")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .kerning(0.4)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background((recipe.isVerified ? Color.green : Color.orange).opacity(0.18), in: Capsule())
+                                .foregroundStyle(recipe.isVerified ? Color.green : Color.orange)
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .pointingHandCursor()
                         }
                     }
 
@@ -298,6 +317,22 @@ struct RecipeCardView: View {
                 Text("(\(recipe.ingredients.count))")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                if let onVerifyIngredients {
+                    Button(action: onVerifyIngredients) {
+                        HStack(spacing: 4) {
+                            Image(systemName: recipe.isVerified ? "checkmark.seal.fill" : "checklist.checked")
+                            Text(recipe.isVerified ? "Verified (Edit)" : "Verify Ingredients…")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background((recipe.isVerified ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+                        .foregroundStyle(recipe.isVerified ? Color.green : Color.orange)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .pointingHandCursor()
+                }
                 Spacer()
                 if !checkedIngredients.isEmpty {
                     Button("Clear (\(checkedIngredients.count))") {

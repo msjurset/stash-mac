@@ -356,6 +356,10 @@ struct NotesView: View {
 
     private func saveInlineEdit() {
         let editID = itemID
+        let formattedNote = FractionFormatter.format(editedText)
+        if formattedNote != editedText {
+            editedText = formattedNote
+        }
         let noteToSave = editedText
         let textChanged = editedText != originalText
 
@@ -372,6 +376,19 @@ struct NotesView: View {
                     collection: nil
                 )
                 originalText = noteToSave
+                // If this item has a recipe card or is tagged as a recipe, automatically
+                // sync any updated ingredient/step edits in Notes into metadata.recipe!
+                if let item = store.items.first(where: { $0.id == editID }),
+                   (item.recipe != nil || item.isRecipe),
+                   var reextracted = RecipeExtractor.extractFromPlaintext(noteToSave, fallbackTitle: item.title, sourceURL: item.url) {
+                    if let existing = item.recipe {
+                        if reextracted.cookHistory.isEmpty && !existing.cookHistory.isEmpty {
+                            reextracted.cookHistory = existing.cookHistory
+                        }
+                        reextracted.verifiedAt = existing.verifiedAt
+                    }
+                    await store.saveRecipe(reextracted, for: editID)
+                }
             }
         }
     }
@@ -409,16 +426,34 @@ struct NotesView: View {
         .frame(minWidth: 780, idealWidth: 840, minHeight: 540, idealHeight: 620)
         .background(Color(nsColor: .textBackgroundColor))
         .onDisappear {
+            let formattedNote = FractionFormatter.format(editedText)
+            if formattedNote != editedText {
+                editedText = formattedNote
+            }
             if let editID = editingItemID, editedText != originalText {
-                store.editItem(
-                    id: editID,
-                    title: nil,
-                    note: editedText,
-                    extractedText: nil,
-                    addTags: [],
-                    removeTags: [],
-                    collection: nil
-                )
+                let noteToSave = editedText
+                Task { @MainActor in
+                    try? await store.editItem(
+                        id: editID,
+                        title: nil,
+                        note: noteToSave,
+                        extractedText: nil,
+                        addTags: [],
+                        removeTags: [],
+                        collection: nil
+                    )
+                    if let item = store.items.first(where: { $0.id == editID }),
+                       (item.recipe != nil || item.isRecipe),
+                       var reextracted = RecipeExtractor.extractFromPlaintext(noteToSave, fallbackTitle: item.title, sourceURL: item.url) {
+                        if let existing = item.recipe {
+                            if reextracted.cookHistory.isEmpty && !existing.cookHistory.isEmpty {
+                                reextracted.cookHistory = existing.cookHistory
+                            }
+                            reextracted.verifiedAt = existing.verifiedAt
+                        }
+                        await store.saveRecipe(reextracted, for: editID)
+                    }
+                }
             }
             editingItemID = nil
             originalText = ""

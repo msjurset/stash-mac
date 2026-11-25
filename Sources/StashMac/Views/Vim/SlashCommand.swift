@@ -147,6 +147,7 @@ public let builtInSlashCommands: [SlashCommand] = [
     .mode(ModeCommand(name: "uc", description: "uppercase mode", mode: .uppercase)),
 
     // Field-level transforms (act on entire text)
+    .field(TransformCommand(name: "frac", description: "normalize fractions (e.g. One and one-quarter → 1 ¼)", transform: { FractionFormatter.format($0) })),
     .field(TransformCommand(name: "trim", description: "trim whitespace", transform: { $0.trimmingCharacters(in: .whitespacesAndNewlines) })),
     .field(TransformCommand(name: "sort", description: "sort lines", transform: { text in
         text.components(separatedBy: .newlines)
