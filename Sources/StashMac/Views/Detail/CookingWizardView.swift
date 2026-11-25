@@ -73,6 +73,7 @@ struct CookingWizardView: View {
     @State private var currentStepIndex: Int = 0
     @State private var completedSteps: Set<Int> = []
     @State private var checkedIngredients: Set<String> = []
+    @State private var isMaximized: Bool = false
     @State private var logAsCooked: Bool = true
     @State private var cookRating: Int = 0
     @State private var cookNote: String = ""
@@ -102,11 +103,16 @@ struct CookingWizardView: View {
 
     private var wizardSize: CGSize {
         if let screen = NSScreen.main?.visibleFrame {
-            let w = min(max(1180, screen.width * 0.84), 1480)
-            let h = min(max(780, screen.height * 0.85), 1000)
+            if isMaximized {
+                let w = max(960, screen.width - 36)
+                let h = max(680, screen.height - 44)
+                return CGSize(width: w, height: h)
+            }
+            let w = min(max(920, screen.width * 0.84), 1480)
+            let h = min(max(680, screen.height * 0.85), 1000)
             return CGSize(width: w, height: h)
         }
-        return CGSize(width: 1220, height: 820)
+        return isMaximized ? CGSize(width: 1440, height: 920) : CGSize(width: 1180, height: 800)
     }
 
     var body: some View {
@@ -130,7 +136,7 @@ struct CookingWizardView: View {
             HStack(spacing: 0) {
                 if !recipe.ingredients.isEmpty {
                     ingredientsSidebar
-                        .frame(width: 350)
+                        .frame(width: isMaximized ? 370 : 320)
                     Divider()
                 }
 
@@ -142,14 +148,18 @@ struct CookingWizardView: View {
 
             wizardFooter
         }
-        .frame(minWidth: 1080, idealWidth: size.width, maxWidth: .infinity, minHeight: 740, idealHeight: size.height, maxHeight: .infinity)
+        .frame(width: size.width, height: size.height)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
+            configureSheetWindowResizable()
             acquireDisplaySleepAssertion()
             installKeyboardMonitor()
             if autoSpeak {
                 speakCurrentStep()
             }
+        }
+        .onChange(of: isMaximized) { _, _ in
+            configureSheetWindowResizable()
         }
         .onChange(of: currentStepIndex) { _, _ in
             if autoSpeak && !isFinished {
@@ -228,6 +238,21 @@ struct CookingWizardView: View {
                 .focusable(false)
                 .help("Read steps aloud (S)")
             }
+
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                    isMaximized.toggle()
+                }
+            } label: {
+                Image(systemName: isMaximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 14, weight: .bold))
+                    .frame(width: 28, height: 28)
+                    .background(Color.primary.opacity(0.08), in: Circle())
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help(isMaximized ? "Restore Size (F)" : "Maximize Cooking Assistant (F)")
 
             Button {
                 dismiss()
@@ -1086,14 +1111,17 @@ struct CookingWizardView: View {
                                             checkedIngredients.insert(key)
                                         }
                                     } label: {
-                                        HStack(spacing: 7) {
+                                        HStack(alignment: .top, spacing: 7) {
                                             Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
                                                 .font(.system(size: 15))
                                                 .foregroundStyle(isChecked ? Color.green : Color.orange)
+                                                .padding(.top, 2)
                                             Text(ing.text)
                                                 .font(.system(size: 15, weight: .semibold))
                                                 .strikethrough(isChecked, color: .secondary)
                                                 .foregroundStyle(isChecked ? .secondary : .primary)
+                                                .multilineTextAlignment(.leading)
+                                                .fixedSize(horizontal: false, vertical: true)
                                         }
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 7)
@@ -1435,12 +1463,32 @@ struct CookingWizardView: View {
                     return nil
                 }
             }
+            // 'F' key (keyCode 3) -> Toggle Maximize
+            if event.keyCode == 3 {
+                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if !flags.contains(.command) && !flags.contains(.control) && !flags.contains(.option) {
+                    MainActor.assumeIsolated {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            isMaximized.toggle()
+                        }
+                    }
+                    return nil
+                }
+            }
             // Escape (53)
             if event.keyCode == 53 {
                 MainActor.assumeIsolated { dismiss() }
                 return nil
             }
             return event
+        }
+    }
+
+    private func configureSheetWindowResizable() {
+        DispatchQueue.main.async {
+            if let sheetWindow = NSApp.keyWindow ?? NSApp.mainWindow?.attachedSheet {
+                sheetWindow.styleMask.insert(.resizable)
+            }
         }
     }
 
