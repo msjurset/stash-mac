@@ -1,16 +1,50 @@
 import SwiftUI
 import AppKit
+import WebKit
 
-/// Interactive side-by-side Recipe Ingredient Verification Wizard.
-/// Lets the user inspect the original recipe scan/photos (or raw OCR text) on the left while
-/// stepping through or editing every ingredient on the right, with one-click fraction pills
-/// (`¼`, `⅓`, `½`, `⅔`, `¾`, `⅛`), automatic fraction normalization, and a "Mark Verified ✓" commit.
+/// Lightweight read-only WKWebView wrapper used inside the Recipe Verification Wizard
+/// so URL-captured recipes (or recipes with a `sourceURL`) can be verified directly
+/// against the live source webpage on the left pane.
+struct VerificationWebPageView: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.allowsBackForwardNavigationGestures = true
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        if webView.url != url && webView.url?.absoluteString != url.absoluteString {
+            webView.load(URLRequest(url: url))
+        }
+    }
+}
+
+/// Interactive two-phase side-by-side Recipe Verification Wizard:
+///   - **Step 1: Verify Ingredients** — check quantities, fractions, and OCR flags against the scan/web/text source.
+///   - **Step 2: Verify Instructions (Cooking Steps)** — check step titles, prose, temperatures, timers, and embedded fractions.
+/// Supports image scans (pinch/double-click zoom, mouse drag & arrow-key pan), URL captures (live Web Page tab + extracted text),
+/// and text/snippet captures.
 struct IngredientVerificationWizardView: View {
     @Environment(\.dismiss) private var dismiss
 
     let item: StashItem
     let initialRecipe: RecipeData
     var onSaveVerified: (_ updatedRecipe: RecipeData, _ syncToNotes: Bool) -> Void
+
+    enum VerificationStage: String, CaseIterable {
+        case ingredients
+        case instructions
+    }
+
+    enum ReferenceSourceTab: String, Equatable {
+        case scan
+        case webpage
+        case text
+    }
 
     struct EditableIngredient: Identifiable, Equatable {
         let id = UUID()
@@ -20,14 +54,35 @@ struct IngredientVerificationWizardView: View {
         var hasOCRSuspicion: Bool
     }
 
+    struct EditableInstruction: Identifiable, Equatable {
+        let id = UUID()
+        var title: String
+        var text: String
+        var section: String?
+        var isConfirmed: Bool
+        var hasOCRSuspicion: Bool
+    }
+
+    @State private var stage: VerificationStage = .ingredients
+    @State private var referenceTab: ReferenceSourceTab = .scan
     @State private var draftTitle: String
     @State private var draftYield: String
     @State private var draftPrepTime: String
     @State private var draftCookTime: String
+
+    // Phase 1: Ingredients state
     @State private var draftIngredients: [EditableIngredient]
     @State private var activeIndex: Int = 0
     @State private var inlineEditingIndex: Int? = nil
     @State private var inlineFocusTrigger: Int = 0
+
+    // Phase 2: Instructions (Steps) state
+    @State private var draftInstructions: [EditableInstruction]
+    @State private var activeStepIndex: Int = 0
+    @State private var inlineEditingStepIndex: Int? = nil
+    @State private var inlineStepFocusTrigger: Int = 0
+
+    // Left reference pane state
     @State private var selectedPhotoIndex: Int = 0
     @State private var zoomScale: CGFloat = 1.0
     @State private var pinchBaseZoom: CGFloat = 1.0
@@ -35,7 +90,6 @@ struct IngredientVerificationWizardView: View {
     @State private var dragStartOffset: CGSize = .zero
     @State private var isDraggingImage: Bool = false
     @State private var keyMonitor: Any? = nil
-    @State private var showRawTextTab: Bool = false
     @State private var syncToNotes: Bool = true
     @State private var isMaximized: Bool = false
 
@@ -52,7 +106,7 @@ struct IngredientVerificationWizardView: View {
         self._draftPrepTime = State(initialValue: recipe.prepTime ?? "")
         self._draftCookTime = State(initialValue: recipe.cookTime ?? "")
 
-        let initialRows: [EditableIngredient] = recipe.ingredients.map { ing in
+        let initialIngRows: [EditableIngredient] = recipe.ingredients.map { ing in
             let formatted = FractionFormatter.format(ing.text)
             let suspicious = Self.detectSuspiciousIngredientLine(ing.text) || (formatted != ing.text)
             return EditableIngredient(
@@ -62,16 +116,39 @@ struct IngredientVerificationWizardView: View {
                 hasOCRSuspicion: suspicious
             )
         }
-        self._draftIngredients = State(initialValue: initialRows)
+        self._draftIngredients = State(initialValue: initialIngRows)
+        let firstSuspiciousIng = initialIngRows.firstIndex(where: { $0.hasOCRSuspicion }) ?? 0
+        self._activeIndex = State(initialValue: firstSuspiciousIng)
 
-        // Default to the first suspicious row if any exist, otherwise row 0
-        let firstSuspicious = initialRows.firstIndex(where: { $0.hasOCRSuspicion }) ?? 0
-        self._activeIndex = State(initialValue: firstSuspicious)
+        let initialStepRows: [EditableInstruction] = recipe.instructions.map { step in
+            let formattedText = FractionFormatter.format(step.text)
+            let formattedTitle = FractionFormatter.format(step.displayTitle ?? "")
+            let suspicious = Self.detectSuspiciousInstructionLine(step.text) || (formattedText != step.text)
+            return EditableInstruction(
+                title: formattedTitle,
+                text: formattedText,
+                section: step.section,
+                isConfirmed: recipe.isVerified && !suspicious,
+                hasOCRSuspicion: suspicious
+            )
+        }
+        self._draftInstructions = State(initialValue: initialStepRows)
+        let firstSuspiciousStep = initialStepRows.firstIndex(where: { $0.hasOCRSuspicion }) ?? 0
+        self._activeStepIndex = State(initialValue: firstSuspiciousStep)
     }
 
-    /// Resolves all image URLs attached to `item` (primary + attached files).
-    /// When an item has multiple photos (e.g., cover dish photo + attached recipe page),
-    /// defaults to the last attached photo if the primary is a cover thumbnail.
+    /// True when the item has a primary local file or attached photo files (i.e. a genuine image/document scan).
+    private var hasPrimaryOrAttachedScan: Bool {
+        if item.storePath.flatMap({ FilePathResolver.resolve(storePath: $0) }) != nil {
+            return true
+        }
+        if let files = item.files, files.contains(where: { FilePathResolver.resolve(storePath: $0.storePath) != nil }) {
+            return true
+        }
+        return false
+    }
+
+    /// Resolves all image URLs attached to `item` (primary + attached files, or hero thumbnail fallback).
     private var photoURLs: [URL] {
         var urls: [URL] = []
         if let primary = item.storePath.flatMap({ FilePathResolver.resolve(storePath: $0) }) {
@@ -93,12 +170,31 @@ struct IngredientVerificationWizardView: View {
         return urls
     }
 
-    private var confirmedCount: Int {
+    /// Web URL for URL-captured items or recipes with `sourceURL`.
+    private var webURL: URL? {
+        if let u = item.url, !u.isEmpty, let parsed = URL(string: u) {
+            return parsed
+        }
+        if let u = initialRecipe.sourceURL, !u.isEmpty, let parsed = URL(string: u) {
+            return parsed
+        }
+        return nil
+    }
+
+    private var confirmedIngredientCount: Int {
         draftIngredients.filter(\.isConfirmed).count
     }
 
-    private var suspiciousCount: Int {
+    private var suspiciousIngredientCount: Int {
         draftIngredients.filter { $0.hasOCRSuspicion && !$0.isConfirmed }.count
+    }
+
+    private var confirmedStepCount: Int {
+        draftInstructions.filter(\.isConfirmed).count
+    }
+
+    private var suspiciousStepCount: Int {
+        draftInstructions.filter { $0.hasOCRSuspicion && !$0.isConfirmed }.count
     }
 
     private var wizardSize: CGSize {
@@ -137,13 +233,7 @@ struct IngredientVerificationWizardView: View {
         .frame(width: size.width, height: size.height)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
-            // If there are 2+ photos (e.g., cover dish photo + recipe scan page),
-            // start on Photo #2 (the recipe text page) for immediate ingredient comparison.
-            if photoURLs.count >= 2 {
-                selectedPhotoIndex = 1
-            } else if photoURLs.isEmpty {
-                showRawTextTab = true
-            }
+            configureInitialReferenceTab()
             installKeyboardMonitor()
             DispatchQueue.main.async {
                 if let sheetWindow = NSApp.keyWindow ?? NSApp.mainWindow?.attachedSheet {
@@ -156,29 +246,56 @@ struct IngredientVerificationWizardView: View {
         }
     }
 
-    // MARK: - Header
+    private func configureInitialReferenceTab() {
+        let urls = photoURLs
+        // For image/cookbook scans with 2+ photos (e.g. cover photo + recipe text scan), default to Scan tab on Photo #2.
+        if hasPrimaryOrAttachedScan && !urls.isEmpty {
+            referenceTab = .scan
+            if urls.count >= 2 {
+                selectedPhotoIndex = 1
+            }
+        } else if webURL != nil {
+            // For URL captures (which only have a dish og:image thumbnail, not a scanned text page),
+            // default to the extracted text or live web page so the user can immediately compare ingredients & steps.
+            let hasText = (item.extractedText?.isEmpty == false) || (item.notes?.isEmpty == false)
+            referenceTab = hasText ? .text : .webpage
+        } else if !urls.isEmpty {
+            referenceTab = .scan
+        } else {
+            referenceTab = .text
+        }
+    }
+
+    // MARK: - Header & Phase Switcher
 
     private var headerBar: some View {
-        HStack(spacing: 12) {
-            Image(systemName: confirmedCount == draftIngredients.count && !draftIngredients.isEmpty
-                  ? "checkmark.seal.fill"
-                  : "checklist.checked")
+        let allVerified = confirmedIngredientCount == draftIngredients.count
+            && confirmedStepCount == draftInstructions.count
+            && (!draftIngredients.isEmpty || !draftInstructions.isEmpty)
+
+        return HStack(spacing: 12) {
+            Image(systemName: allVerified ? "checkmark.seal.fill" : "checklist.checked")
                 .font(.system(size: 26))
-                .foregroundStyle(confirmedCount == draftIngredients.count ? Color.green : Color.orange)
+                .foregroundStyle(allVerified ? Color.green : Color.orange)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
-                    Text("Verify Recipe Ingredients")
+                    Text(stage == .ingredients ? "Step 1 of 2: Verify Ingredients" : "Step 2 of 2: Verify Cooking Steps")
                         .font(.system(size: 18, weight: .bold))
 
                     statusBadge
                 }
-                Text("Pinch or use +/- to zoom scan, drag or use arrow keys to pan. Double-click any ingredient row to edit inline.")
+                Text(stage == .ingredients
+                     ? "Double-click scan to zoom on point, drag or use ←↑↓→ to pan. Double-click any ingredient row to edit inline."
+                     : "Review instruction steps, temperatures, times, and fractions. Double-click any step card to edit inline.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Spacer()
+
+            // Two-Step Wizard Stage Switcher Pills
+            stageSwitcherPills
 
             Button {
                 formatAllFractions()
@@ -189,7 +306,7 @@ struct IngredientVerificationWizardView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .focusable(false)
-            .help("Convert all spelled-out numbers, slash fractions (1/4), and OCR glitches (1/%) to clean Unicode fractions (¼, ½, ¾)")
+            .help("Convert all spelled-out numbers, slash fractions (1/4), and OCR glitches (1/%) across ingredients and steps to clean Unicode fractions (¼, ½, ¾)")
 
             Button {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
@@ -222,22 +339,84 @@ struct IngredientVerificationWizardView: View {
         .background(Color(nsColor: .controlBackgroundColor))
     }
 
+    private var stageSwitcherPills: some View {
+        HStack(spacing: 4) {
+            Button {
+                inlineEditingStepIndex = nil
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    stage = .ingredients
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: confirmedIngredientCount == draftIngredients.count && !draftIngredients.isEmpty
+                          ? "checkmark.circle.fill"
+                          : "1.circle.fill")
+                        .foregroundStyle(stage == .ingredients ? .white : (confirmedIngredientCount == draftIngredients.count && !draftIngredients.isEmpty ? .green : .orange))
+                    Text("Ingredients (\(confirmedIngredientCount)/\(draftIngredients.count))")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(stage == .ingredients ? Color.orange : Color.primary.opacity(0.07))
+                )
+                .foregroundStyle(stage == .ingredients ? .white : .primary)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.tertiary)
+
+            Button {
+                inlineEditingIndex = nil
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    stage = .instructions
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: confirmedStepCount == draftInstructions.count && !draftInstructions.isEmpty
+                          ? "checkmark.circle.fill"
+                          : "2.circle.fill")
+                        .foregroundStyle(stage == .instructions ? .white : (confirmedStepCount == draftInstructions.count && !draftInstructions.isEmpty ? .green : .orange))
+                    Text("Steps (\(confirmedStepCount)/\(draftInstructions.count))")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(stage == .instructions ? Color.orange : Color.primary.opacity(0.07))
+                )
+                .foregroundStyle(stage == .instructions ? .white : .primary)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+        }
+        .padding(3)
+        .background(Color.primary.opacity(0.04), in: Capsule())
+    }
+
     @ViewBuilder
     private var statusBadge: some View {
-        if confirmedCount == draftIngredients.count && !draftIngredients.isEmpty {
+        let confirmed = stage == .ingredients ? confirmedIngredientCount : confirmedStepCount
+        let total = stage == .ingredients ? draftIngredients.count : draftInstructions.count
+        let suspicious = stage == .ingredients ? suspiciousIngredientCount : suspiciousStepCount
+
+        if confirmed == total && total > 0 {
             HStack(spacing: 4) {
                 Image(systemName: "checkmark.seal.fill")
-                Text("All \(draftIngredients.count) Verified")
+                Text("All \(total) Verified")
             }
             .font(.system(size: 11, weight: .bold))
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(Color.green.opacity(0.18), in: Capsule())
             .foregroundStyle(.green)
-        } else if suspiciousCount > 0 {
+        } else if suspicious > 0 {
             HStack(spacing: 4) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                Text("\(suspiciousCount) Flagged for Review · \(confirmedCount)/\(draftIngredients.count) Checked")
+                Text("\(suspicious) Flagged · \(confirmed)/\(total) Checked")
             }
             .font(.system(size: 11, weight: .bold))
             .padding(.horizontal, 8)
@@ -245,7 +424,7 @@ struct IngredientVerificationWizardView: View {
             .background(Color.orange.opacity(0.18), in: Capsule())
             .foregroundStyle(.orange)
         } else {
-            Text("\(confirmedCount) of \(draftIngredients.count) Checked")
+            Text("\(confirmed) of \(total) Checked")
                 .font(.system(size: 11, weight: .semibold))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
@@ -254,10 +433,39 @@ struct IngredientVerificationWizardView: View {
         }
     }
 
-    // MARK: - Left Reference Pane (Source Photo + OCR Text)
+    // MARK: - Left Reference Pane (Scan / Photo, Live Web Page for URL captures, or OCR / Notes Text)
+
+    private var availableReferenceTabs: [ReferenceSourceTab] {
+        var tabs: [ReferenceSourceTab] = []
+        if !photoURLs.isEmpty {
+            tabs.append(.scan)
+        }
+        if webURL != nil {
+            tabs.append(.webpage)
+        }
+        tabs.append(.text)
+        return tabs
+    }
+
+    private func referenceTabLabel(_ tab: ReferenceSourceTab) -> String {
+        switch tab {
+        case .scan:
+            let count = photoURLs.count
+            if hasPrimaryOrAttachedScan {
+                return count > 1 ? "Scan (\(count))" : "Scan / Photo"
+            } else {
+                return "Dish Photo"
+            }
+        case .webpage:
+            return "Web Page"
+        case .text:
+            return webURL != nil && !hasPrimaryOrAttachedScan ? "Page / Notes Text" : "OCR / Notes Text"
+        }
+    }
 
     private var leftReferencePane: some View {
         let urls = photoURLs
+        let tabs = availableReferenceTabs
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text("Source Reference")
@@ -266,13 +474,14 @@ struct IngredientVerificationWizardView: View {
 
                 Spacer()
 
-                if !urls.isEmpty {
-                    Picker("", selection: $showRawTextTab) {
-                        Text("Scan / Photo (\(urls.count))").tag(false)
-                        Text("OCR / Notes Text").tag(true)
+                if tabs.count > 1 {
+                    Picker("", selection: $referenceTab) {
+                        ForEach(tabs, id: \.self) { tab in
+                            Text(referenceTabLabel(tab)).tag(tab)
+                        }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 240)
+                    .frame(width: min(320, CGFloat(tabs.count) * 115))
                 }
             }
             .padding(.horizontal, 14)
@@ -281,192 +490,271 @@ struct IngredientVerificationWizardView: View {
 
             Divider()
 
-            if !showRawTextTab && !urls.isEmpty {
-                let safeIdx = min(max(0, selectedPhotoIndex), urls.count - 1)
-                let currentURL = urls[safeIdx]
-
-                VStack(spacing: 0) {
-                    // Pinch-to-zoom & drag/arrow-key-to-pan interactive photo canvas
-                    GeometryReader { geo in
-                        ZStack {
-                            Color.black.opacity(0.9)
-
-                            if let nsImg = NSImage(contentsOf: currentURL) {
-                                Image(nsImage: nsImg)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fit)
-                                    .frame(
-                                        width: max(200, geo.size.width - 20),
-                                        height: max(200, geo.size.height - 20)
-                                    )
-                                    .scaleEffect(zoomScale)
-                                    .offset(x: panOffset.width, y: panOffset.height)
-                            } else {
-                                Text("Unable to load image")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) { location in
-                            // Step zoom centered on the clicked point up to max (5.0x), then reset to 1.0x
-                            NSApp.keyWindow?.makeFirstResponder(nil)
-                            doubleClickZoom(at: location, in: geo.size)
-                        }
-                        .onTapGesture(count: 1) {
-                            // Clicking the image resigns any active text field so arrow keys immediately pan the photo
-                            NSApp.keyWindow?.makeFirstResponder(nil)
-                        }
-                        .gesture(
-                            DragGesture(minimumDistance: 2)
-                                .onChanged { value in
-                                    if !isDraggingImage {
-                                        isDraggingImage = true
-                                        dragStartOffset = panOffset
-                                        NSApp.keyWindow?.makeFirstResponder(nil)
-                                    }
-                                    panOffset = clampPan(
-                                        CGSize(
-                                            width: dragStartOffset.width + value.translation.width,
-                                            height: dragStartOffset.height + value.translation.height
-                                        ),
-                                        in: geo.size,
-                                        scale: zoomScale
-                                    )
-                                }
-                                .onEnded { _ in
-                                    isDraggingImage = false
-                                    dragStartOffset = panOffset
-                                }
-                        )
-                        .simultaneousGesture(
-                            MagnificationGesture()
-                                .onChanged { mag in
-                                    let nextScale = min(5.0, max(1.0, pinchBaseZoom * mag))
-                                    zoomScale = nextScale
-                                    panOffset = clampPan(panOffset, in: geo.size, scale: nextScale)
-                                    dragStartOffset = panOffset
-                                }
-                                .onEnded { _ in
-                                    pinchBaseZoom = zoomScale
-                                    if zoomScale <= 1.01 {
-                                        resetZoomAndPan()
-                                    }
-                                }
-                        )
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    // Bottom bar: Photo switcher + Zoom controls
-                    HStack(spacing: 10) {
-                        if urls.count > 1 {
-                            ForEach(0..<urls.count, id: \.self) { idx in
-                                Button {
-                                    selectedPhotoIndex = idx
-                                    resetZoomAndPan()
-                                } label: {
-                                    Text(idx == 0 ? "Photo 1 (Cover)" : "Photo \(idx + 1)")
-                                        .font(.caption.weight(selectedPhotoIndex == idx ? .bold : .regular))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(
-                                            Capsule().fill(selectedPhotoIndex == idx ? Color.orange : Color.primary.opacity(0.08))
-                                        )
-                                        .foregroundStyle(selectedPhotoIndex == idx ? .white : .primary)
-                                }
-                                .buttonStyle(.plain)
-                                .focusable(false)
-                            }
-                        } else {
-                            Text("Pinch to zoom · Drag or ←↑↓→ to pan")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Spacer()
-
-                        Button {
-                            adjustZoom(by: -0.35)
-                        } label: {
-                            Image(systemName: "minus.magnifyingglass")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(zoomScale <= 1.0)
-                        .focusable(false)
-
-                        Text("\(Int(round(zoomScale * 100)))%")
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 44)
-
-                        Button {
-                            adjustZoom(by: 0.35)
-                        } label: {
-                            Image(systemName: "plus.magnifyingglass")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(zoomScale >= 5.0)
-                        .focusable(false)
-
-                        if zoomScale > 1.0 || panOffset != .zero {
-                            Button("Reset") {
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
-                                    resetZoomAndPan()
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .focusable(false)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if let extracted = item.extractedText, !extracted.isEmpty {
-                            Text("EXTRACTED OCR TEXT")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(.orange)
-                            Text(extracted)
-                                .font(.system(size: 13, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if let notes = item.notes, !notes.isEmpty {
-                            if item.extractedText?.isEmpty == false {
-                                Divider()
-                            }
-                            Text("ITEM NOTES")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(.orange)
-                            Text(notes)
-                                .font(.system(size: 13, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if (item.extractedText?.isEmpty != false) && (item.notes?.isEmpty != false) {
-                            Text("No OCR transcript or notes on this item.")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(16)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            switch referenceTab {
+            case .scan where !urls.isEmpty:
+                scanReferenceView(urls: urls)
+            case .webpage where webURL != nil:
+                webPageReferenceView(url: webURL!)
+            default:
+                rawTextReferenceView
             }
         }
     }
 
-    // MARK: - Right Verification Pane (Step-by-step Spotlight + Editable List)
+    private func scanReferenceView(urls: [URL]) -> some View {
+        let safeIdx = min(max(0, selectedPhotoIndex), urls.count - 1)
+        let currentURL = urls[safeIdx]
 
+        return VStack(spacing: 0) {
+            // Pinch-to-zoom, double-click progressive zoom on point, & drag/arrow-key-to-pan interactive photo canvas
+            GeometryReader { geo in
+                ZStack {
+                    Color.black.opacity(0.9)
+
+                    if let nsImg = NSImage(contentsOf: currentURL) {
+                        Image(nsImage: nsImg)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(
+                                width: max(200, geo.size.width - 20),
+                                height: max(200, geo.size.height - 20)
+                            )
+                            .scaleEffect(zoomScale)
+                            .offset(x: panOffset.width, y: panOffset.height)
+                    } else {
+                        Text("Unable to load image")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { location in
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                    doubleClickZoom(at: location, in: geo.size)
+                }
+                .onTapGesture(count: 1) {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { value in
+                            if !isDraggingImage {
+                                isDraggingImage = true
+                                dragStartOffset = panOffset
+                                NSApp.keyWindow?.makeFirstResponder(nil)
+                            }
+                            panOffset = clampPan(
+                                CGSize(
+                                    width: dragStartOffset.width + value.translation.width,
+                                    height: dragStartOffset.height + value.translation.height
+                                ),
+                                in: geo.size,
+                                scale: zoomScale
+                            )
+                        }
+                        .onEnded { _ in
+                            isDraggingImage = false
+                            dragStartOffset = panOffset
+                        }
+                )
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { mag in
+                            let nextScale = min(5.0, max(1.0, pinchBaseZoom * mag))
+                            zoomScale = nextScale
+                            panOffset = clampPan(panOffset, in: geo.size, scale: nextScale)
+                            dragStartOffset = panOffset
+                        }
+                        .onEnded { _ in
+                            pinchBaseZoom = zoomScale
+                            if zoomScale <= 1.01 {
+                                resetZoomAndPan()
+                            }
+                        }
+                )
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // Bottom bar: Photo switcher + Zoom controls
+            HStack(spacing: 10) {
+                if urls.count > 1 {
+                    ForEach(0..<urls.count, id: \.self) { idx in
+                        Button {
+                            selectedPhotoIndex = idx
+                            resetZoomAndPan()
+                        } label: {
+                            Text(idx == 0 ? "Photo 1 (Cover)" : "Photo \(idx + 1)")
+                                .font(.caption.weight(selectedPhotoIndex == idx ? .bold : .regular))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule().fill(selectedPhotoIndex == idx ? Color.orange : Color.primary.opacity(0.08))
+                                )
+                                .foregroundStyle(selectedPhotoIndex == idx ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                    }
+                } else {
+                    Text("Double-click or pinch to zoom · Drag or ←↑↓→ to pan")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button {
+                    adjustZoom(by: -0.35)
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(zoomScale <= 1.0)
+                .focusable(false)
+
+                Text("\(Int(round(zoomScale * 100)))%")
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 44)
+
+                Button {
+                    adjustZoom(by: 0.35)
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(zoomScale >= 5.0)
+                .focusable(false)
+
+                if zoomScale > 1.0 || panOffset != .zero {
+                    Button("Reset") {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                            resetZoomAndPan()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .focusable(false)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .controlBackgroundColor))
+        }
+    }
+
+    private func webPageReferenceView(url: URL) -> some View {
+        VStack(spacing: 0) {
+            VerificationWebPageView(url: url)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            HStack(spacing: 8) {
+                Image(systemName: "globe")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(url.host ?? url.absoluteString)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button {
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Label("Open in Browser", systemImage: "arrow.up.forward.square")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .focusable(false)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .controlBackgroundColor))
+        }
+    }
+
+    private var rawTextReferenceView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let u = webURL {
+                    HStack(spacing: 8) {
+                        Image(systemName: "link")
+                            .foregroundStyle(.orange)
+                        Text(u.absoluteString)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("View Live Web Page") {
+                            referenceTab = .webpage
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .focusable(false)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                if let extracted = item.extractedText, !extracted.isEmpty {
+                    Text(webURL != nil && !hasPrimaryOrAttachedScan ? "EXTRACTED PAGE TEXT" : "EXTRACTED OCR TEXT")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.orange)
+                    Text(extracted)
+                        .font(.system(size: 13, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let notes = item.notes, !notes.isEmpty {
+                    if item.extractedText?.isEmpty == false {
+                        Divider()
+                    }
+                    Text("ITEM NOTES")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.orange)
+                    Text(notes)
+                        .font(.system(size: 13, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if (item.extractedText?.isEmpty != false) && (item.notes?.isEmpty != false) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("No raw OCR transcript or notes stored on this item.")
+                            .foregroundStyle(.secondary)
+                        if webURL != nil {
+                            Text("Switch to the 'Web Page' tab above to compare directly against the source recipe website.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Right Verification Pane (Stage 1: Ingredients / Stage 2: Cooking Steps)
+
+    @ViewBuilder
     private var rightVerificationPane: some View {
+        switch stage {
+        case .ingredients:
+            ingredientsVerificationPane
+        case .instructions:
+            instructionsVerificationPane
+        }
+    }
+
+    // MARK: - Stage 1: Ingredients Pane
+
+    private var ingredientsVerificationPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Active Ingredient Spotlight Card (wizard step-by-step inspector)
             if !draftIngredients.isEmpty && activeIndex >= 0 && activeIndex < draftIngredients.count {
                 activeIngredientSpotlight
                 Divider()
@@ -512,7 +800,6 @@ struct IngredientVerificationWizardView: View {
 
             Divider()
 
-            // Full checklist of ingredients
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
@@ -542,7 +829,6 @@ struct IngredientVerificationWizardView: View {
             },
             set: { newValue in
                 guard index >= 0 && index < draftIngredients.count else { return }
-                // Live-format when trailing space is typed after a spelled-out or slash fraction
                 if newValue.hasSuffix(" ") {
                     let trimmed = String(newValue.dropLast())
                     let formatted = FractionFormatter.format(trimmed)
@@ -568,7 +854,7 @@ struct IngredientVerificationWizardView: View {
                 if current.hasOCRSuspicion && !current.isConfirmed {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                        Text("Check quantity / fraction against scan")
+                        Text("Check quantity / fraction against source")
                     }
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.orange)
@@ -614,14 +900,14 @@ struct IngredientVerificationWizardView: View {
                     text: ingredientTextBinding(for: activeIndex),
                     onSubmit: {
                         inlineEditingIndex = nil
-                        confirmAndAdvance()
+                        confirmAndAdvanceIngredient()
                     }
                 )
                 .font(.system(size: 15, weight: .medium))
 
                 Button {
                     inlineEditingIndex = nil
-                    confirmAndAdvance()
+                    confirmAndAdvanceIngredient()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark.circle.fill")
@@ -804,23 +1090,434 @@ struct IngredientVerificationWizardView: View {
         inlineEditingIndex = nil
     }
 
+    // MARK: - Stage 2: Instructions (Cooking Steps) Pane
+
+    private var instructionsVerificationPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !draftInstructions.isEmpty && activeStepIndex >= 0 && activeStepIndex < draftInstructions.count {
+                activeStepSpotlight
+                Divider()
+            }
+
+            HStack(spacing: 12) {
+                Text("Check step order, quantities, temperatures (°F/°C), and timers against the source.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button {
+                    addNewInstructionStep()
+                } label: {
+                    Label("Add Step", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .focusable(false)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color.primary.opacity(0.02))
+
+            Divider()
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(draftInstructions.enumerated()), id: \.element.id) { idx, step in
+                            instructionRow(index: idx, step: step)
+                                .id(step.id)
+                        }
+                    }
+                    .padding(14)
+                }
+                .onChange(of: activeStepIndex) { _, newIdx in
+                    if newIdx >= 0 && newIdx < draftInstructions.count {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo(draftInstructions[newIdx].id, anchor: .center)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func stepTitleBinding(for index: Int) -> Binding<String> {
+        Binding(
+            get: {
+                guard index >= 0 && index < draftInstructions.count else { return "" }
+                return draftInstructions[index].title
+            },
+            set: { newValue in
+                guard index >= 0 && index < draftInstructions.count else { return }
+                draftInstructions[index].title = newValue
+            }
+        )
+    }
+
+    private func stepTextBinding(for index: Int) -> Binding<String> {
+        Binding(
+            get: {
+                guard index >= 0 && index < draftInstructions.count else { return "" }
+                return draftInstructions[index].text
+            },
+            set: { newValue in
+                guard index >= 0 && index < draftInstructions.count else { return }
+                if newValue.hasSuffix(" ") {
+                    let trimmed = String(newValue.dropLast())
+                    let formatted = FractionFormatter.format(trimmed)
+                    if formatted != trimmed {
+                        draftInstructions[index].text = formatted + " "
+                        return
+                    }
+                }
+                draftInstructions[index].text = newValue
+            }
+        )
+    }
+
+    private var activeStepSpotlight: some View {
+        let current = draftInstructions[activeStepIndex]
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("COOKING STEP \(activeStepIndex + 1) OF \(draftInstructions.count)")
+                    .font(.system(size: 11, weight: .bold))
+                    .kerning(0.6)
+                    .foregroundStyle(.orange)
+
+                if current.hasOCRSuspicion && !current.isConfirmed {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text("Check numbers / fractions in this step")
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    Button {
+                        if activeStepIndex > 0 {
+                            inlineEditingStepIndex = nil
+                            activeStepIndex -= 1
+                        }
+                    } label: {
+                        Image(systemName: "chevron.up")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(activeStepIndex <= 0)
+                    .focusable(false)
+
+                    Button {
+                        if activeStepIndex + 1 < draftInstructions.count {
+                            inlineEditingStepIndex = nil
+                            activeStepIndex += 1
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(activeStepIndex + 1 >= draftInstructions.count)
+                    .focusable(false)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("Step Title:")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                FilterField(
+                    placeholder: "Optional short step summary (e.g. Simmer the chili)…",
+                    text: stepTitleBinding(for: activeStepIndex)
+                )
+                .font(.system(size: 13, weight: .semibold))
+
+                Button {
+                    inlineEditingStepIndex = nil
+                    confirmAndAdvanceStep()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill")
+                        Text(activeStepIndex + 1 < draftInstructions.count ? "Verify Step & Next" : "Verify Step")
+                            .fontWeight(.semibold)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.large)
+                .focusable(false)
+                .help("Format fractions, mark this cooking step verified, and advance to the next step")
+            }
+
+            FilterField(
+                placeholder: "Full cooking instruction for Step \(activeStepIndex + 1)…",
+                text: stepTextBinding(for: activeStepIndex),
+                onSubmit: {
+                    inlineEditingStepIndex = nil
+                    confirmAndAdvanceStep()
+                }
+            )
+            .font(.system(size: 14))
+
+            // Quick symbols & fraction helper bar for cooking steps
+            HStack(spacing: 6) {
+                Text("Insert in Step:")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                ForEach(["¼", "⅓", "½", "⅔", "¾", "°F", "°C", "–"], id: \.self) { token in
+                    Button {
+                        appendTokenToActiveStep(token)
+                    } label: {
+                        Text(token)
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help("Append \(token) to step text")
+                }
+
+                Spacer()
+
+                Button("Format Fractions in Step") {
+                    draftInstructions[activeStepIndex].text = FractionFormatter.format(draftInstructions[activeStepIndex].text)
+                    draftInstructions[activeStepIndex].title = FractionFormatter.format(draftInstructions[activeStepIndex].title)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.plain)
+                .foregroundStyle(.orange)
+                .focusable(false)
+            }
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.07))
+    }
+
+    private func instructionRow(index: Int, step: EditableInstruction) -> some View {
+        let isCurrent = index == activeStepIndex
+        let isInlineEditing = inlineEditingStepIndex == index
+
+        return HStack(alignment: .top, spacing: 10) {
+            Button {
+                draftInstructions[index].text = FractionFormatter.format(draftInstructions[index].text)
+                draftInstructions[index].title = FractionFormatter.format(draftInstructions[index].title)
+                draftInstructions[index].isConfirmed.toggle()
+                if draftInstructions[index].isConfirmed {
+                    draftInstructions[index].hasOCRSuspicion = false
+                }
+            } label: {
+                Image(systemName: step.isConfirmed
+                      ? "checkmark.circle.fill"
+                      : (step.hasOCRSuspicion ? "exclamationmark.circle.fill" : "circle"))
+                    .font(.system(size: 18))
+                    .foregroundStyle(step.isConfirmed ? Color.green : (step.hasOCRSuspicion ? Color.orange : Color.secondary.opacity(0.6)))
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .padding(.top, 2)
+
+            Text("\(index + 1).")
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+                .foregroundStyle(isCurrent ? Color.orange : .secondary)
+                .frame(width: 22, alignment: .trailing)
+                .padding(.top, 2)
+
+            if isInlineEditing {
+                VStack(alignment: .leading, spacing: 6) {
+                    FilterField(
+                        placeholder: "Optional step title…",
+                        text: stepTitleBinding(for: index),
+                        font: .systemFont(ofSize: 13, weight: .semibold)
+                    )
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: .textBackgroundColor)))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.secondary.opacity(0.35), lineWidth: 1))
+
+                    FilterField(
+                        placeholder: "Edit step instructions…",
+                        text: stepTextBinding(for: index),
+                        font: .systemFont(ofSize: 13, weight: .regular),
+                        autoFocus: true,
+                        focusTrigger: inlineStepFocusTrigger,
+                        onSubmit: {
+                            commitInlineStepEdit(at: index, markVerified: true)
+                        },
+                        onKey: { key in
+                            if key == .escape {
+                                commitInlineStepEdit(at: index, markVerified: false)
+                                return true
+                            }
+                            return false
+                        },
+                        onEndEditing: {
+                            if inlineEditingStepIndex == index {
+                                commitInlineStepEdit(at: index, markVerified: false)
+                            }
+                        }
+                    )
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 1.5))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                VStack(alignment: .leading, spacing: 3) {
+                    if !step.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(step.title)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.primary)
+                    }
+                    Text(step.text)
+                        .font(.system(size: 13.5, weight: isCurrent ? .medium : .regular))
+                        .foregroundStyle(step.isConfirmed ? .primary : (step.hasOCRSuspicion ? Color.orange : .primary))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if step.hasOCRSuspicion && !step.isConfirmed {
+                Text("Review")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.orange)
+            }
+
+            Button {
+                if inlineEditingStepIndex == index {
+                    inlineEditingStepIndex = nil
+                }
+                draftInstructions.remove(at: index)
+                if activeStepIndex >= draftInstructions.count {
+                    activeStepIndex = max(0, draftInstructions.count - 1)
+                }
+            } label: {
+                Image(systemName: "trash")
+                    .font(.caption)
+                    .foregroundStyle(.secondary.opacity(0.7))
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help("Remove cooking step")
+            .padding(.top, 2)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isCurrent ? Color.orange.opacity(0.14) : (step.isConfirmed ? Color.green.opacity(0.05) : Color.primary.opacity(0.03)))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(isCurrent ? Color.orange : (step.hasOCRSuspicion && !step.isConfirmed ? Color.orange.opacity(0.45) : Color.clear), lineWidth: isCurrent ? 1.5 : 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            activeStepIndex = index
+            inlineEditingStepIndex = index
+            inlineStepFocusTrigger += 1
+        }
+        .onTapGesture(count: 1) {
+            if inlineEditingStepIndex != index {
+                inlineEditingStepIndex = nil
+            }
+            activeStepIndex = index
+        }
+    }
+
+    private func commitInlineStepEdit(at index: Int, markVerified: Bool) {
+        guard index >= 0 && index < draftInstructions.count else {
+            inlineEditingStepIndex = nil
+            return
+        }
+        draftInstructions[index].text = FractionFormatter.format(draftInstructions[index].text)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        draftInstructions[index].title = FractionFormatter.format(draftInstructions[index].title)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if markVerified {
+            draftInstructions[index].isConfirmed = true
+            draftInstructions[index].hasOCRSuspicion = false
+        }
+        inlineEditingStepIndex = nil
+    }
+
     // MARK: - Footer
 
     private var footerBar: some View {
         HStack(spacing: 14) {
-            Toggle("Update Notes with verified ingredient list", isOn: $syncToNotes)
+            Toggle("Update Notes with verified ingredients & steps", isOn: $syncToNotes)
                 .toggleStyle(.checkbox)
                 .font(.callout)
 
             Spacer()
 
-            Button("Verify All & Save ✓") {
-                commitVerifiedRecipe()
+            if stage == .ingredients {
+                Button("Verify All & Save ✓") {
+                    commitVerifiedRecipe()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .focusable(false)
+                .help("Mark both ingredients and steps verified and save immediately")
+
+                if !draftInstructions.isEmpty {
+                    Button {
+                        advanceFromIngredientsToSteps()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("Verify Ingredients & Next: Steps (\(draftInstructions.count))")
+                                .fontWeight(.semibold)
+                            Image(systemName: "arrow.right")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.large)
+                    .focusable(false)
+                }
+            } else {
+                Button {
+                    inlineEditingStepIndex = nil
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        stage = .ingredients
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.left")
+                        Text("Back to Ingredients")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .focusable(false)
+
+                Button {
+                    commitVerifiedRecipe()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.seal.fill")
+                        Text("Verify All & Save Recipe ✓")
+                            .fontWeight(.semibold)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .controlSize(.large)
+                .focusable(false)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.green)
-            .controlSize(.large)
-            .focusable(false)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
@@ -854,18 +1551,14 @@ struct IngredientVerificationWizardView: View {
             nextScale = maxZoom
         }
 
-        // Keep the clicked image point anchored under the cursor while zooming in,
-        // and shift smoothly toward the center of the viewport so the target region is easy to read.
         let centerX = containerSize.width * 0.5
         let centerY = containerSize.height * 0.5
         let clickDX = clickLocation.x - centerX
         let clickDY = clickLocation.y - centerY
 
-        // Unscaled offset of the clicked point relative to the image center:
         let imagePointX = (clickDX - panOffset.width) / max(1.0, zoomScale)
         let imagePointY = (clickDY - panOffset.height) / max(1.0, zoomScale)
 
-        // Center the clicked image point in the viewport at `nextScale`:
         let proposedOffset = CGSize(
             width: -imagePointX * nextScale,
             height: -imagePointY * nextScale
@@ -897,7 +1590,6 @@ struct IngredientVerificationWizardView: View {
 
     private func panImage(dx: CGFloat, dy: CGFloat) {
         let paneSize = CGSize(width: wizardSize.width * 0.46, height: wizardSize.height - 150)
-        // If at 1.0x zoom and user presses an arrow key to pan, auto-bump to 1.6x so panning is immediately useful
         let effectiveScale: CGFloat
         if zoomScale <= 1.01 {
             effectiveScale = 1.6
@@ -934,9 +1626,10 @@ struct IngredientVerificationWizardView: View {
                 return responder is NSTextView || responder is NSTextField
             }
             if isEditingText {
-                if event.keyCode == 53 { // Escape resigns first responder from text input so arrow keys can pan
+                if event.keyCode == 53 {
                     MainActor.assumeIsolated {
                         inlineEditingIndex = nil
+                        inlineEditingStepIndex = nil
                         _ = NSApp.keyWindow?.makeFirstResponder(nil)
                     }
                     return nil
@@ -946,32 +1639,32 @@ struct IngredientVerificationWizardView: View {
 
             let step: CGFloat = event.modifierFlags.contains(.shift) ? 130 : 65
             switch event.keyCode {
-            case 123: // Left arrow -> pan image left (move viewport left / offset right)
+            case 123: // Left arrow
                 MainActor.assumeIsolated { panImage(dx: step, dy: 0) }
                 return nil
-            case 124: // Right arrow -> pan image right
+            case 124: // Right arrow
                 MainActor.assumeIsolated { panImage(dx: -step, dy: 0) }
                 return nil
-            case 126: // Up arrow -> pan image up
+            case 126: // Up arrow
                 MainActor.assumeIsolated { panImage(dx: 0, dy: step) }
                 return nil
-            case 125: // Down arrow -> pan image down
+            case 125: // Down arrow
                 MainActor.assumeIsolated { panImage(dx: 0, dy: -step) }
                 return nil
-            case 24, 69: // '+' / '=' -> zoom in
+            case 24, 69: // '+' / '='
                 MainActor.assumeIsolated { adjustZoom(by: 0.35) }
                 return nil
-            case 27, 78: // '-' -> zoom out
+            case 27, 78: // '-'
                 MainActor.assumeIsolated { adjustZoom(by: -0.35) }
                 return nil
-            case 29, 82: // '0' -> reset zoom & pan
+            case 29, 82: // '0'
                 MainActor.assumeIsolated {
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
                         resetZoomAndPan()
                     }
                 }
                 return nil
-            case 53: // Escape -> close wizard
+            case 53: // Escape
                 MainActor.assumeIsolated { dismiss() }
                 return nil
             default:
@@ -989,7 +1682,7 @@ struct IngredientVerificationWizardView: View {
 
     // MARK: - Actions & Heuristics
 
-    private func confirmAndAdvance() {
+    private func confirmAndAdvanceIngredient() {
         guard activeIndex >= 0 && activeIndex < draftIngredients.count else { return }
         let formatted = FractionFormatter.format(draftIngredients[activeIndex].text)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -997,7 +1690,6 @@ struct IngredientVerificationWizardView: View {
         draftIngredients[activeIndex].isConfirmed = true
         draftIngredients[activeIndex].hasOCRSuspicion = false
 
-        // Advance to next unconfirmed ingredient, or next index
         if let nextUnconfirmed = draftIngredients.indices.first(where: { $0 > activeIndex && !draftIngredients[$0].isConfirmed }) {
             activeIndex = nextUnconfirmed
         } else if let anyUnconfirmed = draftIngredients.indices.first(where: { !draftIngredients[$0].isConfirmed }) {
@@ -1007,9 +1699,44 @@ struct IngredientVerificationWizardView: View {
         }
     }
 
+    private func confirmAndAdvanceStep() {
+        guard activeStepIndex >= 0 && activeStepIndex < draftInstructions.count else { return }
+        draftInstructions[activeStepIndex].text = FractionFormatter.format(draftInstructions[activeStepIndex].text)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        draftInstructions[activeStepIndex].title = FractionFormatter.format(draftInstructions[activeStepIndex].title)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        draftInstructions[activeStepIndex].isConfirmed = true
+        draftInstructions[activeStepIndex].hasOCRSuspicion = false
+
+        if let nextUnconfirmed = draftInstructions.indices.first(where: { $0 > activeStepIndex && !draftInstructions[$0].isConfirmed }) {
+            activeStepIndex = nextUnconfirmed
+        } else if let anyUnconfirmed = draftInstructions.indices.first(where: { !draftInstructions[$0].isConfirmed }) {
+            activeStepIndex = anyUnconfirmed
+        } else if activeStepIndex + 1 < draftInstructions.count {
+            activeStepIndex += 1
+        }
+    }
+
+    private func advanceFromIngredientsToSteps() {
+        inlineEditingIndex = nil
+        for idx in draftIngredients.indices {
+            draftIngredients[idx].text = FractionFormatter.format(draftIngredients[idx].text)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            draftIngredients[idx].isConfirmed = true
+            draftIngredients[idx].hasOCRSuspicion = false
+        }
+        withAnimation(.easeInOut(duration: 0.22)) {
+            stage = .instructions
+        }
+    }
+
     private func formatAllFractions() {
         for idx in draftIngredients.indices {
             draftIngredients[idx].text = FractionFormatter.format(draftIngredients[idx].text)
+        }
+        for idx in draftInstructions.indices {
+            draftInstructions[idx].text = FractionFormatter.format(draftInstructions[idx].text)
+            draftInstructions[idx].title = FractionFormatter.format(draftInstructions[idx].title)
         }
         draftYield = FractionFormatter.format(draftYield)
     }
@@ -1017,7 +1744,6 @@ struct IngredientVerificationWizardView: View {
     private func insertOrReplaceLeadingQuantity(with fraction: String) {
         guard activeIndex >= 0 && activeIndex < draftIngredients.count else { return }
         let current = draftIngredients[activeIndex].text.trimmingCharacters(in: .whitespaces)
-        // Replace leading number/fraction before unit or noun if one exists, otherwise prepend
         let leadingQtyPattern = #"^(?:(?:\d+\s+)?[½⅓⅔¼¾⅛⅜⅝⅞]|\d+\s+\d+/\d+|\d+/\d+|\d+(?:\.\d+)?)\s+"#
         if let range = current.range(of: leadingQtyPattern, options: .regularExpression) {
             var updated = current
@@ -1025,6 +1751,16 @@ struct IngredientVerificationWizardView: View {
             draftIngredients[activeIndex].text = updated
         } else {
             draftIngredients[activeIndex].text = "\(fraction) \(current)"
+        }
+    }
+
+    private func appendTokenToActiveStep(_ token: String) {
+        guard activeStepIndex >= 0 && activeStepIndex < draftInstructions.count else { return }
+        let cur = draftInstructions[activeStepIndex].text
+        if cur.isEmpty || cur.hasSuffix(" ") {
+            draftInstructions[activeStepIndex].text += token
+        } else {
+            draftInstructions[activeStepIndex].text += " \(token)"
         }
     }
 
@@ -1036,6 +1772,14 @@ struct IngredientVerificationWizardView: View {
         inlineFocusTrigger += 1
     }
 
+    private func addNewInstructionStep() {
+        let newStep = EditableInstruction(title: "", text: "", section: nil, isConfirmed: false, hasOCRSuspicion: false)
+        draftInstructions.append(newStep)
+        activeStepIndex = draftInstructions.count - 1
+        inlineEditingStepIndex = activeStepIndex
+        inlineStepFocusTrigger += 1
+    }
+
     private func commitVerifiedRecipe() {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
@@ -1045,10 +1789,16 @@ struct IngredientVerificationWizardView: View {
             guard !formatted.isEmpty else { return nil }
             return RecipeIngredient(text: formatted, section: row.section)
         }
-        let cleanInstructions: [RecipeInstruction] = initialRecipe.instructions.map { step in
-            var copy = step
-            copy.text = FractionFormatter.format(step.text)
-            return copy
+        let cleanInstructions: [RecipeInstruction] = draftInstructions.enumerated().compactMap { idx, row in
+            let formattedText = FractionFormatter.format(row.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !formattedText.isEmpty else { return nil }
+            let formattedTitle = FractionFormatter.format(row.title).trimmingCharacters(in: .whitespacesAndNewlines)
+            return RecipeInstruction(
+                stepNumber: idx + 1,
+                title: formattedTitle.isEmpty ? nil : formattedTitle,
+                text: formattedText,
+                section: row.section
+            )
         }
 
         var updated = initialRecipe
@@ -1087,6 +1837,26 @@ struct IngredientVerificationWizardView: View {
         }
         // 4. Starts directly with a unit ("cups broth", "tablespoons oil") with missing leading number
         if trimmed.range(of: #"^(?:cups?|tbsp\.?|tablespoons?|tsp\.?|teaspoons?|oz\.?|ounces?|lbs?\.?|pounds?|cans?|slices?|cloves?)\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Flags cooking step instructions that contain OCR fraction glitches, unformatted fractions, or suspiciously truncated text.
+    static func detectSuspiciousInstructionLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count < 10 { return true }
+        let lower = trimmed.lowercased()
+
+        // 1. OCR fraction corruption inside step text ("1/% tsp", "V2 cup", "12 teaspoon")
+        if trimmed.contains("%") || lower.contains("v2 ") || lower.contains("v4 ") {
+            return true
+        }
+        if trimmed.range(of: #"\b(?:12|14|34|13|23|[2348])\s+(?:teaspoon|tablespoon|cup)\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        // 2. Unformatted ASCII slash fractions ("1/2", "1/4") or spelled-out fractions ("one-quarter")
+        if FractionFormatter.format(trimmed) != trimmed {
             return true
         }
         return false

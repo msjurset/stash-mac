@@ -708,5 +708,13 @@ import Testing
     #expect(FractionFormatter.format("V2 teaspoon salt") == "½ teaspoon salt")
 }
 
+@Test func testVerificationWizardSuspiciousInstructionDetection() {
+    #expect(IngredientVerificationWizardView.detectSuspiciousInstructionLine("Stir in 1/% teaspoon salt and simmer."))
+    #expect(IngredientVerificationWizardView.detectSuspiciousInstructionLine("Add 1/2 cup broth and bring to a boil."))
+    #expect(IngredientVerificationWizardView.detectSuspiciousInstructionLine("Mix in one-quarter cup brown sugar."))
+    #expect(!IngredientVerificationWizardView.detectSuspiciousInstructionLine("Add the ground turkey and break it into large chunks, then stir to mix."))
+}
+
+
 
 

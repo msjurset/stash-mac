@@ -793,13 +793,13 @@ struct ItemDetailView: View {
                     showIngredientVerificationWizard = true
                 } label: {
                     Label(
-                        recipe.isVerified ? "Verify Ingredients" : "Verify Ingredients…",
+                        recipe.isVerified ? "Verify Recipe" : "Verify Recipe…",
                         systemImage: recipe.isVerified ? "checkmark.seal.fill" : "checklist.checked"
                     )
                 }
                 .controlSize(.small)
                 .focusable(false)
-                .help("Open side-by-side Ingredient Verification Wizard to check quantities and fractions against the scan")
+                .help("Open side-by-side Recipe Verification Wizard to check ingredients and cooking steps against the source")
 
                 Button {
                     isExtractingRecipe = true
@@ -856,7 +856,7 @@ struct ItemDetailView: View {
         .buttonStyle(.plain)
         .focusable(false)
         .pointingHandCursor()
-        .help(recipe.isVerified ? "Ingredients verified — click to re-verify or edit" : "Ingredients not yet verified — click to launch Ingredient Verification Wizard")
+        .help(recipe.isVerified ? "Recipe verified — click to re-verify or edit ingredients & steps" : "Recipe not yet verified — click to launch Recipe Verification Wizard")
     }
 
     private func recipePill(_ text: String) -> some View {

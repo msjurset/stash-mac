@@ -1441,7 +1441,7 @@ final class StashStore {
         }
         await saveRecipe(recipe, for: item.id, updatedNote: updatedNote)
         await MainActor.run {
-            self.flashMessage = "Ingredients verified ✓"
+            self.flashMessage = "Recipe verified ✓"
         }
     }
 
