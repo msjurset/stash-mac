@@ -1527,70 +1527,117 @@ final class StashStore {
         }
     }
 
-    /// Extracts a recipe for an existing item using on-device deterministic extraction first
-    /// (URL HTML -> Plaintext heuristics), falling back to AI only if needed and available.
-    func extractRecipeForItem(_ item: StashItem, prefs: AIPrefsStore) async -> RecipeData? {
+    /// Extracts or refreshes a recipe for an existing item.
+    /// - When `forceResetFromOriginalSource` is `false` (the default):
+    ///   - Incorporates user edits from `item.notes` first whenever the recipe has already been verified
+    ///     or when `item.notes` contains a structured recipe block, preserving `verifiedAt`, `cookHistory`,
+    ///     and rich metadata (`imageURL`, `author`, `category`, `cuisine`, `nutrition`, `sourceURL`).
+    /// - When `forceResetFromOriginalSource` is `true` ("Reset from Original Source"):
+    ///   - Explicitly bypasses `item.notes`, re-extracting fresh from the original URL webpage or raw OCR
+    ///     `extractedText` (with AI fallback if needed) and clearing `verifiedAt` (`nil`) while keeping `cookHistory`.
+    func extractRecipeForItem(
+        _ item: StashItem,
+        prefs: AIPrefsStore,
+        forceResetFromOriginalSource: Bool = false
+    ) async -> RecipeData? {
         identifyingItemIDs.insert(item.id)
         defer { identifyingItemIDs.remove(item.id) }
 
-        let existingCookHistory = item.recipe?.cookHistory ?? []
-        let existingVerifiedAt = item.recipe?.verifiedAt
+        let existingRecipe = item.recipe
+        let existingCookHistory = existingRecipe?.cookHistory ?? []
+        let existingVerifiedAt = forceResetFromOriginalSource ? nil : existingRecipe?.verifiedAt
+        let trimmedNotes = item.notes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedExtracted = item.extractedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        func preserveExistingMetadata(into target: inout RecipeData,verifiedAt: String?) {
+            if target.cookHistory.isEmpty && !existingCookHistory.isEmpty {
+                target.cookHistory = existingCookHistory
+            }
+            target.verifiedAt = verifiedAt
+            if let existing = existingRecipe {
+                if target.imageURL == nil { target.imageURL = existing.imageURL }
+                if target.author == nil { target.author = existing.author }
+                if target.sourceURL == nil { target.sourceURL = existing.sourceURL ?? item.url }
+                if target.category == nil { target.category = existing.category }
+                if target.cuisine == nil { target.cuisine = existing.cuisine }
+                if target.nutrition == nil { target.nutrition = existing.nutrition }
+                if (target.description == nil || target.description?.isEmpty == true) {
+                    target.description = existing.description
+                }
+            }
+        }
+
+        // Default Path: If NOT forcing a reset from the original source, check `item.notes` FIRST
+        // whenever the item already has a recipe (or verified recipe) so user edits in Notes / Verifier
+        // are always incorporated instead of being overwritten by a remote URL or raw OCR.
+        if !forceResetFromOriginalSource,
+           !trimmedNotes.isEmpty,
+           (existingRecipe != nil || item.url == nil || item.url?.isEmpty == true),
+           var fromNotes = RecipeExtractor.extractFromPlaintext(
+               trimmedNotes,
+               fallbackTitle: existingRecipe?.title ?? item.title,
+               sourceURL: existingRecipe?.sourceURL ?? item.url
+           ) {
+            preserveExistingMetadata(into: &fromNotes, verifiedAt: existingVerifiedAt)
+            await saveRecipe(fromNotes, for: item.id)
+            flashMessage = existingVerifiedAt != nil ? "Recipe synced from verified notes ✓" : "Recipe synced from notes ✓"
+            return fromNotes
+        }
 
         // 1. Try deterministic URL extraction if the item has a URL
         if let urlStr = item.url, !urlStr.isEmpty, let u = URL(string: urlStr) {
             if var recipe = try? await RecipeExtractor.extract(from: u) {
-                if recipe.cookHistory.isEmpty && !existingCookHistory.isEmpty {
-                    recipe.cookHistory = existingCookHistory
-                }
-                recipe.verifiedAt = existingVerifiedAt
+                preserveExistingMetadata(into: &recipe, verifiedAt: existingVerifiedAt)
                 await saveRecipe(recipe, for: item.id)
                 if item.thumbnailPath == nil, let imgURL = recipe.imageURL, !imgURL.isEmpty {
                     _ = try? await cli.thumbnailSet(id: item.id, url: imgURL)
                     loadAll()
                 }
-                flashMessage = "Recipe extracted ✓"
+                flashMessage = forceResetFromOriginalSource ? "Recipe reset from original URL ✓" : "Recipe extracted ✓"
                 return recipe
             }
         }
 
-        // 2. Try deterministic plaintext heuristics on notes first, then extractedText,
-        //    then combined (avoiding duplicate ingredients/steps when notes & extractedText mirror each other).
-        let trimmedNotes = item.notes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let trimmedExtracted = item.extractedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // 2. Try deterministic plaintext heuristics on candidate texts.
+        //    When `forceResetFromOriginalSource` is true and raw `extractedText` exists, prefer `extractedText`
+        //    over `notes` so the user gets a genuine reset from the raw OCR scan.
         let combinedText = [trimmedNotes, trimmedExtracted]
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
 
-        let textCandidates = [trimmedNotes, trimmedExtracted, combinedText].filter { !$0.isEmpty }
+        let textCandidates: [String]
+        if forceResetFromOriginalSource && !trimmedExtracted.isEmpty {
+            textCandidates = [trimmedExtracted, trimmedNotes, combinedText].filter { !$0.isEmpty }
+        } else {
+            textCandidates = [trimmedNotes, trimmedExtracted, combinedText].filter { !$0.isEmpty }
+        }
+
         for candidate in textCandidates {
             if var recipe = RecipeExtractor.extractFromPlaintext(
                 candidate,
                 fallbackTitle: item.title,
                 sourceURL: item.url
             ) {
-                if recipe.cookHistory.isEmpty && !existingCookHistory.isEmpty {
-                    recipe.cookHistory = existingCookHistory
-                }
+                preserveExistingMetadata(into: &recipe, verifiedAt: existingVerifiedAt)
                 await saveRecipe(recipe, for: item.id)
-                flashMessage = "Recipe extracted ✓"
+                flashMessage = forceResetFromOriginalSource ? "Recipe reset from original text ✓" : "Recipe extracted ✓"
                 return recipe
             }
         }
 
         // 3. Fallback to AI extraction if user has an API key configured
-        if !combinedText.isEmpty && prefs.hasKey {
+        let aiSourceText = (forceResetFromOriginalSource && !trimmedExtracted.isEmpty) ? trimmedExtracted : combinedText
+        if !aiSourceText.isEmpty && prefs.hasKey {
             do {
                 if var recipe = try await RecipeExtractor.extractWithAI(
-                    text: combinedText,
+                    text: aiSourceText,
                     fallbackTitle: item.title,
                     sourceURL: item.url,
                     prefs: prefs
                 ) {
-                    if recipe.cookHistory.isEmpty && !existingCookHistory.isEmpty {
-                        recipe.cookHistory = existingCookHistory
-                    }
+                    preserveExistingMetadata(into: &recipe, verifiedAt: existingVerifiedAt)
                     await saveRecipe(recipe, for: item.id)
-                    flashMessage = "Recipe extracted with AI ✓"
+                    flashMessage = forceResetFromOriginalSource ? "Recipe reset from original source with AI ✓" : "Recipe extracted with AI ✓"
                     return recipe
                 }
             } catch let failoverErr as GeminiFailoverApprovalRequiredError {
@@ -1599,7 +1646,11 @@ final class StashStore {
                     itemID: item.id,
                     durationHours: failoverErr.durationHours,
                     retryAction: { [weak self] in
-                        _ = await self?.extractRecipeForItem(item, prefs: prefs)
+                        _ = await self?.extractRecipeForItem(
+                            item,
+                            prefs: prefs,
+                            forceResetFromOriginalSource: forceResetFromOriginalSource
+                        )
                     }
                 )
                 return nil

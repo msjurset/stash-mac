@@ -18,6 +18,7 @@ struct RecipeCardView: View {
     @State private var checkedIngredients: Set<String> = []
     @State private var copiedFeedback = false
     @State private var isRefreshingRecipe = false
+    @State private var showResetConfirm = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -67,6 +68,42 @@ struct RecipeCardView: View {
                 .strokeBorder(Color.orange.opacity(0.3), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.06), radius: 6, x: 0, y: 2)
+        .confirmationDialog(
+            "Reset Recipe Card from Original Source?",
+            isPresented: $showResetConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Reset from Original Source", role: .destructive) {
+                isRefreshingRecipe = true
+                Task {
+                    _ = await store.extractRecipeForItem(
+                        item,
+                        prefs: aiPrefs,
+                        forceResetFromOriginalSource: true
+                    )
+                    isRefreshingRecipe = false
+                }
+            }
+            Button("Sync from Notes (Keep Edits)") {
+                isRefreshingRecipe = true
+                Task {
+                    _ = await store.extractRecipeForItem(
+                        item,
+                        prefs: aiPrefs,
+                        forceResetFromOriginalSource: false
+                    )
+                    isRefreshingRecipe = false
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let sourceDesc = (item.url?.isEmpty == false) ? "the original webpage URL" : "the raw OCR scan text"
+            if recipe.isVerified {
+                Text("This recipe has already been verified. Resetting from \(sourceDesc) will discard your verified ingredient and step edits and mark the recipe as Unverified.")
+            } else {
+                Text("Resetting will rebuild the Recipe Card directly from \(sourceDesc), ignoring any edits made in Notes.")
+            }
+        }
     }
 
     // MARK: - Header
@@ -194,12 +231,22 @@ struct RecipeCardView: View {
                         Button {
                             isRefreshingRecipe = true
                             Task {
-                                _ = await store.extractRecipeForItem(item, prefs: aiPrefs)
+                                _ = await store.extractRecipeForItem(
+                                    item,
+                                    prefs: aiPrefs,
+                                    forceResetFromOriginalSource: false
+                                )
                                 isRefreshingRecipe = false
                             }
                         } label: {
-                            Label("Re-extract Recipe", systemImage: "arrow.clockwise")
+                            Label("Re-extract Recipe (Keep Edits)", systemImage: "arrow.clockwise")
                         }
+                        Button {
+                            showResetConfirm = true
+                        } label: {
+                            Label("Reset from Original Source…", systemImage: "arrow.counterclockwise")
+                        }
+                        Divider()
                         Button(role: .destructive) {
                             Task {
                                 await store.removeRecipe(for: item.id)

@@ -715,6 +715,32 @@ import Testing
     #expect(!IngredientVerificationWizardView.detectSuspiciousInstructionLine("Add the ground turkey and break it into large chunks, then stir to mix."))
 }
 
+@Test func testExtractFromPlaintextPreservesStepTitlesFromVerifiedNotes() {
+    let verifiedNotes = """
+    A hearty chili rich with spices.
+    Prep Time: 15 minutes
+    Cook Time: 30 minutes
+    Servings: 4 to 6 servings
+
+    Ingredients:
+    - 1 ½ tablespoons unsweetened cocoa powder
+    - 1 ½ tablespoons chili powder
+    - 2 cups low-sodium chicken broth
+
+    Instructions:
+    1. Prepare the spice mixture: In a small bowl, mix together the cocoa powder and chili powder.
+    2. Simmer the chili: Adjust the heat to medium-low and simmer for 30 minutes.
+    """
+
+    let extracted = RecipeExtractor.extractFromPlaintext(verifiedNotes, fallbackTitle: "Halfling Chili")
+    #expect(extracted != nil)
+    #expect(extracted?.instructions.count == 2)
+    #expect(extracted?.instructions[0].title == "Prepare the spice mixture")
+    #expect(extracted?.instructions[0].text == "In a small bowl, mix together the cocoa powder and chili powder.")
+    #expect(extracted?.instructions[1].title == "Simmer the chili")
+    #expect(extracted?.instructions[1].text == "Adjust the heat to medium-low and simmer for 30 minutes.")
+}
+
 
 
 

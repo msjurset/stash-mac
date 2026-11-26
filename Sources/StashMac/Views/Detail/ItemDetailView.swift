@@ -34,6 +34,7 @@ struct ItemDetailView: View {
     @State private var showCookingWizard = false
     @State private var showIngredientVerificationWizard = false
     @State private var isExtractingRecipe = false
+    @State private var showResetRecipeConfirm = false
 
     private var pinnedViews: PinnedScrollableViews {
         if hasScrolledSincePin { return [] }
@@ -584,6 +585,42 @@ struct ItemDetailView: View {
         } message: {
             Text("This action cannot be undone.")
         }
+        .confirmationDialog(
+            "Reset Recipe Card from Original Source?",
+            isPresented: $showResetRecipeConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Reset from Original Source", role: .destructive) {
+                isExtractingRecipe = true
+                Task {
+                    _ = await store.extractRecipeForItem(
+                        item,
+                        prefs: aiPrefs,
+                        forceResetFromOriginalSource: true
+                    )
+                    isExtractingRecipe = false
+                }
+            }
+            Button("Sync from Notes (Keep Edits)") {
+                isExtractingRecipe = true
+                Task {
+                    _ = await store.extractRecipeForItem(
+                        item,
+                        prefs: aiPrefs,
+                        forceResetFromOriginalSource: false
+                    )
+                    isExtractingRecipe = false
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let sourceDesc = (item.url?.isEmpty == false) ? "the original webpage URL" : "the raw OCR scan text"
+            if item.recipe?.isVerified == true {
+                Text("This recipe has already been verified. Resetting from \(sourceDesc) will discard your verified ingredient and step edits and mark the recipe as Unverified.")
+            } else {
+                Text("Resetting will rebuild the Recipe Card directly from \(sourceDesc), ignoring any edits made in Notes.")
+            }
+        }
     }
 
     @ViewBuilder
@@ -801,23 +838,53 @@ struct ItemDetailView: View {
                 .focusable(false)
                 .help("Open side-by-side Recipe Verification Wizard to check ingredients and cooking steps against the source")
 
-                Button {
-                    isExtractingRecipe = true
-                    Task {
-                        _ = await store.extractRecipeForItem(item, prefs: aiPrefs)
-                        isExtractingRecipe = false
-                    }
-                } label: {
-                    if isExtractingRecipe {
-                        ProgressView().controlSize(.mini)
-                    } else {
+                if isExtractingRecipe {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .padding(.horizontal, 4)
+                } else {
+                    Button {
+                        if NSEvent.modifierFlags.contains(.option) {
+                            showResetRecipeConfirm = true
+                        } else {
+                            isExtractingRecipe = true
+                            Task {
+                                _ = await store.extractRecipeForItem(
+                                    item,
+                                    prefs: aiPrefs,
+                                    forceResetFromOriginalSource: false
+                                )
+                                isExtractingRecipe = false
+                            }
+                        }
+                    } label: {
                         Image(systemName: "arrow.clockwise")
                     }
+                    .controlSize(.small)
+                    .focusable(false)
+                    .help("Rebuild Recipe Card incorporating your verified / Notes edits (Option-click or right-click to reset fresh from original source)")
+                    .contextMenu {
+                        Button {
+                            isExtractingRecipe = true
+                            Task {
+                                _ = await store.extractRecipeForItem(
+                                    item,
+                                    prefs: aiPrefs,
+                                    forceResetFromOriginalSource: false
+                                )
+                                isExtractingRecipe = false
+                            }
+                        } label: {
+                            Label("Re-extract Recipe (Keep Verified & Notes Edits)", systemImage: "arrow.clockwise")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            showResetRecipeConfirm = true
+                        } label: {
+                            Label("Reset Recipe from Original Source…", systemImage: "arrow.counterclockwise")
+                        }
+                    }
                 }
-                .controlSize(.small)
-                .focusable(false)
-                .disabled(isExtractingRecipe)
-                .help("Re-extract Recipe")
             }
         }
     }

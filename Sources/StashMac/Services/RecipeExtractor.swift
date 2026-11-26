@@ -86,7 +86,7 @@ enum RecipeExtractor {
         var cookTime: String? = nil
         var totalTime: String? = nil
         var ingredients: [RecipeIngredient] = []
-        var instructionStrings: [(text: String, section: String?)] = []
+        var instructionStrings: [(title: String?, text: String, section: String?)] = []
 
         let ingHeaderRegex = try? NSRegularExpression(
             pattern: #"^(?:#+\s*|\*\*|__)?(?:ingredients(?:\s*(?:\([^)]*\)|for\b[^:]*|-.*))?|what you(?:'ll)? need(?:\s*\([^)]*\))?|shopping list(?:\s*\([^)]*\))?)(?:\*\*|__)?\s*:?\s*$"#,
@@ -167,7 +167,8 @@ enum RecipeExtractor {
                         line.replacingOccurrences(of: #"^[-*•▪◦▢]\s*"#, with: "", options: .regularExpression)
                     )
                     if !stepText.isEmpty {
-                        instructionStrings.append((text: stepText, section: nil))
+                        let split = splitStepTitleAndText(stepText)
+                        instructionStrings.append((title: split.title, text: split.text, section: nil))
                     }
                     continue
                 }
@@ -197,7 +198,8 @@ enum RecipeExtractor {
                     )
                 )
                 if !stepText.isEmpty {
-                    instructionStrings.append((text: stepText, section: currentSubSection))
+                    let split = splitStepTitleAndText(stepText)
+                    instructionStrings.append((title: split.title, text: split.text, section: currentSubSection))
                 }
             case .notes:
                 break
@@ -207,7 +209,7 @@ enum RecipeExtractor {
         // Fallback for headerless recipes (e.g., TikTok/YouTube video notes with measured/bulleted ingredients + numbered steps)
         if ingredients.count < 2 || instructionStrings.isEmpty {
             var fallbackIngs: [RecipeIngredient] = []
-            var fallbackSteps: [(text: String, section: String?)] = []
+            var fallbackSteps: [(title: String?, text: String, section: String?)] = []
             var seenStep = false
             for line in lines {
                 let nsLine = NSRange(line.startIndex..<line.endIndex, in: line)
@@ -224,7 +226,8 @@ enum RecipeExtractor {
                         line.replacingOccurrences(of: #"^[-*•▪◦▢]\s*"#, with: "", options: .regularExpression)
                     )
                     if stepText.count >= 8 {
-                        fallbackSteps.append((text: stepText, section: nil))
+                        let split = splitStepTitleAndText(stepText)
+                        fallbackSteps.append((title: split.title, text: split.text, section: nil))
                     }
                     continue
                 }
@@ -249,7 +252,7 @@ enum RecipeExtractor {
         let instructions = instructionStrings.enumerated().map { idx, item in
             RecipeInstruction(
                 stepNumber: idx + 1,
-                title: nil,
+                title: item.title,
                 text: item.text,
                 section: item.section
             )
@@ -1002,6 +1005,27 @@ enum RecipeExtractor {
         let pattern = #"^(?:Step\s*\d+[\s:.-]*|\d+\s*[.):-]\s*)"#
         return str.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Splits a step line like `"Prepare the spice mixture: In a small bowl, mix..."` or `"**Sear**: Brown the ribs..."`
+    /// into an optional short `title` (<= 48 chars, no digits) and the remaining instruction `text`.
+    static func splitStepTitleAndText(_ stepLine: String) -> (title: String?, text: String) {
+        let trimmed = stepLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let colonIdx = trimmed.firstIndex(of: ":") else {
+            return (nil, trimmed)
+        }
+        let rawPrefix = trimmed[..<colonIdx]
+            .trimmingCharacters(in: CharacterSet(charactersIn: "*_ \t"))
+        let remainder = trimmed[trimmed.index(after: colonIdx)...]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPrefix.isEmpty,
+              rawPrefix.count <= 48,
+              remainder.count >= 12,
+              !rawPrefix.contains(where: { $0.isNumber }),
+              !rawPrefix.lowercased().hasPrefix("note") else {
+            return (nil, trimmed)
+        }
+        return (rawPrefix, remainder)
     }
 
     /// Unescapes common and decimal/hex HTML entities.
