@@ -216,7 +216,10 @@ enum HelpTopic: String, CaseIterable, Identifiable, Codable, Hashable {
                 .bullet([
                     "Open — Launch the item in its default app (browser for links, Finder for files)",
                     "Start Cooking — Launch the step-by-step Cooking Assistant on recipe items (press Spacebar to advance steps, Shift-Space or ← to go back)",
+                    "Verify Recipe — Launch the side-by-side Recipe Verification Wizard to compare ingredients and steps against the source scan or webpage, format fractions, and drag rows to reorder ingredients or steps",
                     "Extract Recipe — Extract structured ingredients and steps from recipe URLs or text without blog preamble",
+                    "Send to Phone/Tablet — Beam a recipe to a connected phone or kitchen tablet via live SSE handoff, Home Assistant push notification, or QR code",
+                    "Nature Atlas — Open the interactive range map, 12-month seasonality scrubber, safety badge, and morphology sheet for identified natural specimens",
                     "Edit — Modify title, notes, extracted text, tags, and collection",
                     "Delete — Permanently remove the item (with confirmation)",
                 ]),

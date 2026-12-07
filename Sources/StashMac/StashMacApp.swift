@@ -9,6 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var eventMonitor: Any?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        NSView.swizzleFocusRingTypeOnce()
+
         // Layer 0: Force-set the prediction-subsystem defaults in our app's
         // persistent domain. Earlier attempts at register() (only
         // fills gaps) and setVolatileDomain on NSArgumentDomain
@@ -53,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let window = notification.object as? NSWindow else { return }
             MainActor.assumeIsolated {
                 installFieldEditorInterceptor(on: window)
+                suppressToolbarFocusRings(in: window)
                 reapPredictivePanels()
             }
         }
@@ -93,10 +96,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        swizzleDynamicFocusRingClasses()
         // Re-sweep in case any windows came up between
         // applicationWillFinishLaunching and now.
         for window in NSApp.windows {
             installFieldEditorInterceptor(on: window)
+            suppressToolbarFocusRings(in: window)
         }
         // Touch the QLPreviewPanel singleton early so its one-time
         // creation happens during launch — when our interceptors

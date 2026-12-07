@@ -309,6 +309,10 @@ class VimHostTextView: NSTextView {
     /// field gets nothing. Same trap for Cmd+C / Cmd+X / Cmd+A.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if isCurrentFirstResponder, event.modifierFlags.contains(.command) {
+            if (event.keyCode == 36 || event.keyCode == 76), let submit = submitHandler {
+                submit()
+                return true
+            }
             switch event.charactersIgnoringModifiers {
             case "v": pasteAsPlainText(nil); return true
             case "c": copy(nil); return true

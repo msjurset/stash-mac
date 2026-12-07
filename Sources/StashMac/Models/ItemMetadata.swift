@@ -19,17 +19,22 @@ struct ItemMetadata: Codable, Equatable, Hashable {
     var camera: CameraInfo?
     /// Structured recipe metadata extracted from a recipe URL or note.
     var recipe: RecipeData?
+    /// Structured biogeographic, seasonality, safety, and morphological
+    /// metadata extracted during AI identification of natural specimens.
+    var nature: NatureData?
 
     enum CodingKeys: String, CodingKey {
         case language
         case camera
         case recipe
+        case nature
     }
 
-    init(language: String? = nil, camera: CameraInfo? = nil, recipe: RecipeData? = nil) {
+    init(language: String? = nil, camera: CameraInfo? = nil, recipe: RecipeData? = nil, nature: NatureData? = nil) {
         self.language = language
         self.camera = camera
         self.recipe = recipe
+        self.nature = nature
     }
 
     init(from decoder: Decoder) throws {
@@ -37,6 +42,7 @@ struct ItemMetadata: Codable, Equatable, Hashable {
         self.language = try? container.decodeIfPresent(String.self, forKey: .language)
         self.camera = try? container.decodeIfPresent(CameraInfo.self, forKey: .camera)
         self.recipe = try? container.decodeIfPresent(RecipeData.self, forKey: .recipe)
+        self.nature = try? container.decodeIfPresent(NatureData.self, forKey: .nature)
     }
 
     struct CameraInfo: Codable, Equatable, Hashable {

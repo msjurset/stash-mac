@@ -35,6 +35,8 @@ struct ItemDetailView: View {
     @State private var showIngredientVerificationWizard = false
     @State private var isExtractingRecipe = false
     @State private var showResetRecipeConfirm = false
+    @State private var showNatureAtlas = false
+    @State private var natureAtlasInitialTab: NatureAtlasHTMLBuilder.InitialTab = .atlas
 
     private var pinnedViews: PinnedScrollableViews {
         if hasScrolledSincePin { return [] }
@@ -238,6 +240,13 @@ struct ItemDetailView: View {
                                 .disabled(isExtractingRecipe)
                             }
                         }
+                    }
+
+                    if let nature = item.nature {
+                        DetailSection(title: "Field Guide & Atlas") {
+                            natureSummaryCard(nature: nature)
+                        }
+                        .id("nature-atlas-section")
                     }
 
                     NotesView(text: item.notes ?? "", itemID: item.id)
@@ -536,6 +545,14 @@ struct ItemDetailView: View {
         }
         .sheet(isPresented: $showLinkSheet) {
             LinkItemSheet(sourceItemID: item.id)
+        }
+        .sheet(isPresented: $showNatureAtlas) {
+            NatureAtlasSheet(
+                focusedItem: item,
+                allItems: store.items,
+                initialTab: natureAtlasInitialTab,
+                onClose: { showNatureAtlas = false }
+            )
         }
         .sheet(isPresented: $showCookingWizard) {
             if let recipe = item.recipe {
@@ -885,6 +902,75 @@ struct ItemDetailView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func natureSummaryCard(nature: NatureData) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                if let cat = nature.category, !cat.isEmpty {
+                    Text(cat.capitalized)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
+                if let sci = nature.scientificName, !sci.isEmpty {
+                    Text(sci)
+                        .font(.callout)
+                        .italic()
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                if let status = nature.safety?.status, !status.isEmpty {
+                    let lower = status.lowercased()
+                    let tint: Color = (lower.contains("deadly") || lower.contains("toxic") || lower.contains("venom"))
+                        ? .red
+                        : (lower.contains("edible") && !lower.contains("inedible") ? .green : .orange)
+                    Text(status.replacingOccurrences(of: "_", with: " ").capitalized)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(tint.opacity(0.16), in: Capsule())
+                        .overlay(Capsule().strokeBorder(tint.opacity(0.45), lineWidth: 1))
+                        .foregroundStyle(tint)
+                }
+                if let regions = nature.biogeography?.regions, !regions.isEmpty {
+                    recipePill("\(regions.count) region\(regions.count == 1 ? "" : "s")")
+                }
+                if let looks = nature.morphology?.lookalikes, !looks.isEmpty {
+                    recipePill("\(looks.count) look-alike\(looks.count == 1 ? "" : "s")")
+                }
+                Spacer()
+            }
+
+            if let notes = nature.seasonality?.regionalNotes, !notes.isEmpty {
+                Text(notes)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    natureAtlasInitialTab = .atlas
+                    showNatureAtlas = true
+                } label: {
+                    Label("Interactive Atlas", systemImage: "map.fill")
+                }
+                .controlSize(.small)
+                .focusable(false)
+
+                Button {
+                    natureAtlasInitialTab = .safety
+                    showNatureAtlas = true
+                } label: {
+                    Label("Safety & Look-Alikes", systemImage: "exclamationmark.triangle.fill")
+                }
+                .controlSize(.small)
+                .focusable(false)
             }
         }
     }

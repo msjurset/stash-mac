@@ -16,7 +16,7 @@ struct NotesView: View {
     @State private var focusCursor: Int? = nil
     @State private var isShowingAIChat = false
     @State private var aiQuestion = ""
-    @FocusState private var isAIChatFocused: Bool
+    @State private var aiInputHeight: CGFloat = 22
     @State private var mediaDuration: Double? = nil
 
     private var isTruncated: Bool { text.count > 500 }
@@ -152,6 +152,13 @@ struct NotesView: View {
                     VimAwareEditor(
                         itemID: itemID,
                         text: $editedText,
+                        onSubmit: {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isFocused = false
+                            }
+                            saveInlineEdit()
+                            NSApp.keyWindow?.makeFirstResponder(nil)
+                        },
                         onFocusChanged: { focused in
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 isFocused = focused
@@ -188,7 +195,7 @@ struct NotesView: View {
 
                 // AI Follow-up Chat
                 if aiPrefs.hasKey {
-                    HStack(spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
                         // Transcribe button for audio or video items with no transcript
                         if let item = store.items.first(where: { $0.id == itemID })
                             ?? store.fetchedItem.flatMap({ $0.id == itemID ? $0 : nil }),
@@ -246,7 +253,6 @@ struct NotesView: View {
                                     isShowingAIChat.toggle()
                                     if isShowingAIChat {
                                         store.markSeen(itemID)
-                                        isAIChatFocused = true
                                     }
                                 }
                             }
@@ -270,26 +276,32 @@ struct NotesView: View {
                                 }
                             }
                             .foregroundStyle(isShowingAIChat ? Color.accentColor : Color.secondary)
+                            .padding(.top, isShowingAIChat ? 3 : 0)
                         }
                         .buttonStyle(.plain)
+                        .focusable(false)
                         .help("Ask \(aiPrefs.activeProvider.displayName) a follow-up question")
                         .disabled(store.identifyingItemIDs.contains(itemID))
 
                         if isShowingAIChat {
-                            FilterField(
-                                placeholder: "Ask a follow-up...",
+                            AskGeminiInputView(
+                                placeholder: "Ask a follow-up... (Enter to send, Shift+Enter for newline)",
                                 text: $aiQuestion,
+                                dynamicHeight: $aiInputHeight,
                                 onSubmit: {
-                                    let q = aiQuestion.trimmingCharacters(in: .whitespaces)
+                                    let q = aiQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
                                     guard !q.isEmpty else { return }
                                     store.askAI(id: itemID, question: q)
                                     aiQuestion = ""
+                                    aiInputHeight = 22
+                                    isShowingAIChat = false
+                                },
+                                onCancel: {
                                     isShowingAIChat = false
                                 }
                             )
-                            .focused($isAIChatFocused)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 13))
+                            .frame(height: max(22, min(aiInputHeight, 120)))
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .transition(.asymmetric(
                                 insertion: .move(edge: .leading).combined(with: .opacity),
                                 removal: .opacity
@@ -299,7 +311,7 @@ struct NotesView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(Color.primary.opacity(0.05))
-                    .clipShape(Capsule())
+                    .clipShape(RoundedRectangle(cornerRadius: isShowingAIChat ? 12 : 999))
                     .padding(.top, text.isEmpty ? 0 : 4)
                 }
             }
@@ -415,12 +427,19 @@ struct NotesView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             Divider()
-            NotesTextEditor(itemID: itemID, text: $editedText, onAction: { action in
-                if action.name == "archive" {
-                    store.archiveItems(ids: [itemID])
+            NotesTextEditor(
+                itemID: itemID,
+                text: $editedText,
+                onSubmit: {
                     showEditor = false
+                },
+                onAction: { action in
+                    if action.name == "archive" {
+                        store.archiveItems(ids: [itemID])
+                        showEditor = false
+                    }
                 }
-            })
+            )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 780, idealWidth: 840, minHeight: 540, idealHeight: 620)
@@ -473,12 +492,14 @@ struct NotesView: View {
 private struct NotesTextEditor: View {
     let itemID: String?
     @Binding var text: String
+    var onSubmit: (() -> Void)? = nil
     var onAction: ((ActionCommand) -> Void)? = nil
 
     var body: some View {
         VimAwareEditor(
             itemID: itemID,
             text: $text,
+            onSubmit: onSubmit,
             onAction: onAction,
             badgePlacement: .bottomFooter,
             font: .systemFont(ofSize: 13),
@@ -487,5 +508,163 @@ private struct NotesTextEditor: View {
             monospaced: true,
             initialFocusCursor: 0
         )
+    }
+}
+
+/// Auto-growing, word-wrapping multiline input for the "Ask Gemini" follow-up
+/// field. Uses `NSTextView` with autofill / inline prediction / writing tools
+/// disabled. Enter (or Cmd+Enter) submits; Shift+Enter inserts a newline;
+/// Escape dismisses.
+private struct AskGeminiInputView: NSViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    @Binding var dynamicHeight: CGFloat
+    var onSubmit: () -> Void
+    var onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+
+        let tv = AskGeminiTextView()
+        tv.delegate = context.coordinator
+        tv.onSubmit = { context.coordinator.parent.onSubmit() }
+        tv.onCancel = { context.coordinator.parent.onCancel() }
+        tv.placeholderText = placeholder
+        tv.font = .systemFont(ofSize: 13)
+        tv.textColor = .labelColor
+        tv.insertionPointColor = .labelColor
+        tv.drawsBackground = false
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.isAutomaticTextReplacementEnabled = false
+        tv.isAutomaticSpellingCorrectionEnabled = false
+        tv.isContinuousSpellCheckingEnabled = false
+        if #available(macOS 14.0, *) {
+            tv.inlinePredictionType = .no
+        }
+        if #available(macOS 15.0, *) {
+            tv.writingToolsBehavior = .none
+        }
+        tv.textContainerInset = NSSize(width: 0, height: 2)
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.textContainer?.widthTracksTextView = true
+        tv.isHorizontallyResizable = false
+        tv.isVerticallyResizable = true
+        tv.minSize = NSSize(width: 0, height: 22)
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.autoresizingMask = [.width]
+        tv.string = text
+
+        scroll.documentView = tv
+        context.coordinator.textView = tv
+
+        DispatchQueue.main.async {
+            tv.window?.makeFirstResponder(tv)
+            context.coordinator.recalculateHeight(for: tv)
+        }
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = scroll.documentView as? AskGeminiTextView else { return }
+        tv.placeholderText = placeholder
+        if tv.string != text {
+            tv.string = text
+            tv.needsDisplay = true
+        }
+        context.coordinator.recalculateHeight(for: tv)
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: AskGeminiInputView
+        weak var textView: AskGeminiTextView?
+
+        init(_ parent: AskGeminiInputView) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = notification.object as? AskGeminiTextView else { return }
+            parent.text = tv.string
+            tv.needsDisplay = true
+            recalculateHeight(for: tv)
+        }
+
+        func recalculateHeight(for tv: NSTextView) {
+            guard let tc = tv.textContainer, let lm = tv.layoutManager else { return }
+            let width = max(tv.bounds.width, tv.enclosingScrollView?.contentSize.width ?? 200)
+            if width > 10, abs(tc.containerSize.width - width) > 1 {
+                tc.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+            }
+            lm.ensureLayout(for: tc)
+            let used = lm.usedRect(for: tc).height + tv.textContainerInset.height * 2 + 2
+            let clamped = max(22, min(ceil(used), 120))
+            if abs(parent.dynamicHeight - clamped) > 0.5 {
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.dynamicHeight = clamped
+                }
+            }
+        }
+    }
+}
+
+private final class AskGeminiTextView: NSTextView {
+    var onSubmit: (() -> Void)?
+    var onCancel: (() -> Void)?
+    var placeholderText: String = ""
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if string.isEmpty, !placeholderText.isEmpty {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font ?? NSFont.systemFont(ofSize: 13),
+                .foregroundColor: NSColor.placeholderTextColor
+            ]
+            let pt = NSPoint(
+                x: textContainerInset.width + (textContainer?.lineFragmentPadding ?? 0),
+                y: textContainerInset.height
+            )
+            (placeholderText as NSString).draw(at: pt, withAttributes: attrs)
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, event.modifierFlags.contains(.command) {
+            if event.keyCode == 36 || event.keyCode == 76 {
+                onSubmit?()
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // Escape dismisses the Ask Gemini field
+        if event.keyCode == 53 {
+            onCancel?()
+            return
+        }
+        // Enter (without Shift) or Cmd+Enter submits; Shift+Enter inserts newline
+        if event.keyCode == 36 || event.keyCode == 76 {
+            if event.modifierFlags.contains(.shift) && !event.modifierFlags.contains(.command) {
+                insertNewline(nil)
+                return
+            }
+            onSubmit?()
+            return
+        }
+        super.keyDown(with: event)
     }
 }

@@ -30,12 +30,12 @@ enum RecipeExtractor {
     static func extract(html: String, sourceURL: String? = nil) -> RecipeData? {
         // 1. Try JSON-LD (covers ~95% of recipe websites)
         if let recipe = extractJSONLD(from: html, sourceURL: sourceURL) {
-            return recipe
+            return enrichIngredientSections(for: recipe, html: html)
         }
 
         // 2. Try Microdata / semantic HTML
         if let recipe = extractMicrodata(from: html, sourceURL: sourceURL) {
-            return recipe
+            return enrichIngredientSections(for: recipe, html: html)
         }
 
         // 3. Try HTML heuristic extraction (WP Recipe Maker, Tasty Recipes, Create)
@@ -101,17 +101,59 @@ enum RecipeExtractor {
             options: .caseInsensitive
         )
         let numberedStepRegex = try? NSRegularExpression(
-            pattern: #"^(?:step\s*\d+[\s:.\-)+]+|\d+\s*[.\)\-:]\s*)\S+"#,
+            pattern: #"^(?:step\s*\d+[\s:.\-)+]+|\d+\s*[.\)\-:]\s+|\d+\s+(?:put|add|stir|mix|whisk|combine|beat|fold|knead|roll|cut|transfer|bake|cook|heat|preheat|melt|saute|sauté|simmer|boil|bring|pour|season|toss|serve|place|arrange|sprinkle|drizzle|garnish|remove|let|cool|chill|refrigerate|freeze|cover|uncover|drain|rinse|peel|chop|dice|slice|mince|grate|mash|puree|purée|blend|process|rub|brush|coat|dredge|fry|sear|brown|roast|broil|grill|steam|poach|marinate|soak|dissolve|reduce|thicken|strain|sift|grease|line|butter|flour|working|meanwhile|in|using|once|when|gradually|slowly|carefully)\b)\S*"#,
             options: .caseInsensitive
         )
+        let bulletPrefixRegex = try? NSRegularExpression(
+            pattern: #"^(?:[-*•▪◦▢]|\[\s*[xX]?\s*\])\s+"#,
+            options: []
+        )
         let measuredIngRegex = try? NSRegularExpression(
-            pattern: #"^(?:[-*•▪◦▢]\s*)?(?:(?:\d+\s+)?\d+/\d+|\d+(?:\.\d+)?(?:\s*[-–]\s*\d+(?:\.\d+)?)?|[½⅓⅔¼¾⅛⅜⅝⅞]+|\d+\s*[½⅓⅔¼¾⅛⅜⅝⅞])\s*(?:\([^)]+\)\s*)?(?:cups?|c\.|tbsp\.?|tablespoons?|tsp\.?|teaspoons?|oz\.?|ounces?|lbs?\.?|pounds?|g|grams?|kg|ml|l|liters?|pinch(?:es)?|dash(?:es)?|cloves?|cans?|slices?|pieces?|stalks?|bunches?|heads?|sprigs?|packages?|pkgs?|jars?|bottles?|boxes?|bags?|sticks?|ears?|fillets?|breasts?|thighs?|medium|large|small|fresh|whole)\b"#,
+            pattern: #"^(?:[-*•▪◦▢]\s*)?(?:(?:about|approx\.?|approximately)\s+)?(?:(?:\d+\s+)?\d+/\d+|\d+(?:\.\d+)?(?:\s*[-–]\s*\d+(?:\.\d+)?)?|[½⅓⅔¼¾⅛⅜⅝⅞]+|\d+\s*[½⅓⅔¼¾⅛⅜⅝⅞]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|a|an)\s*(?:\([^)]+\)\s*)?(?:cups?|c\.|tbsp\.?|tablespoons?|tsp\.?|teaspoons?|oz\.?|ounces?|lbs?\.?|pounds?|g|grams?|kg|ml|l|liters?|pinch(?:es)?|dash(?:es)?|cloves?|cans?|slices?|pieces?|stalks?|bunches?|heads?|sprigs?|packages?|pkgs?|jars?|bottles?|boxes?|bags?|sticks?|ears?|fillets?|breasts?|thighs?|medium|large|small|fresh|whole|eggs?|egg\s+yolks?|egg\s+whites?|lemons?|limes?|oranges?|onions?|shallots?|avocados?|apples?|bananas?|potatoes?|sweet\s+potatoes?|carrots?|peppers?|jalape[ñn]os?|chil(?:i|e|ies)|tomatoes?|cucumbers?|zucchinis?|tortillas?|rolls?|buns?|bay\s+lea(?:f|ves))\b"#,
             options: .caseInsensitive
         )
         let saltOrOptionalRegex = try? NSRegularExpression(
-            pattern: #"^(?:[-*•▪◦▢]\s*)?(?:salt(?:\s+and\s+(?:black\s+)?pepper)?\b|optional\s*:|to taste\b)"#,
+            pattern: #"^(?:[-*•▪◦▢]\s*)?(?:(?:kosher\s+|sea\s+|fine\s+|coarse\s+|flaky\s+)?salt(?:\s+and\s+(?:(?:freshly\s+ground|cracked|coarse)\s+)?(?:black\s+|white\s+)?pepper)?\b|freshly\s+ground\s+(?:black\s+)?pepper\b|optional\s*:|to taste\b|for\s+(?:serving|garnish|dusting|greasing|the\s+pan)\b|cooking\s+spray\b|(?:extra-virgin\s+)?olive\s+oil\b|vegetable\s+oil\b|canola\s+oil\b|melted\s+butter\b|water\b)"#,
             options: .caseInsensitive
         )
+        let ingContinuationStartRegex = try? NSRegularExpression(
+            pattern: #"^(?:\([^)]*\)|or\b|and\b|plus\b|to\s+taste\b|for\s+(?:dusting|sprinkling|serving|garnish|greasing|the\s+pan|rolling)\b|extra\b|more\b|divided\b|optional\b|at\s+room\s+temperature\b|room\s+temperature\b|softened\b|melted\b|diced\b|chopped\b|minced\b|sliced\b|grated\b|shredded\b|beaten\b|peeled\b|seeded\b|halved\b|quartered\b|rinsed\b|drained\b|undrained\b|packed\b|sifted\b|trimmed\b|scrubbed\b|cored\b|pitted\b|crushed\b|toasted\b|warmed\b|chilled\b| thawed\b|cut\s+into\b|broken\s+into\b|torn\s+into\b|such\s+as\b|preferably\b|see\s+note\b|if\s+desired\b|if\s+using\b|adjusted\b)"#,
+            options: .caseInsensitive
+        )
+        let ingPrevContinuationEndRegex = try? NSRegularExpression(
+            pattern: #"(?:\b(?:plus|and|or|with|into|for|of|to|from|in|on|at|as|about|approx\.?)|[,/\-&])$"#,
+            options: .caseInsensitive
+        )
+
+        var instructionsUseNumberedSteps = false
+
+        func isIngredientContinuation(previousText: String, rawCandidateLine: String, cleanedCandidate: String) -> Bool {
+            let nsRaw = NSRange(rawCandidateLine.startIndex..<rawCandidateLine.endIndex, in: rawCandidateLine)
+            // Explicit bullet or checkbox always starts a new ingredient
+            if bulletPrefixRegex?.firstMatch(in: rawCandidateLine, range: nsRaw) != nil {
+                return false
+            }
+            // Line starting with a measured quantity or standalone salt/optional starter starts a new ingredient
+            // unless the previous line explicitly ended mid-phrase (e.g. "plus", "or", ",", unclosed "(").
+            let openParens = previousText.filter { $0 == "(" }.count
+            let closeParens = previousText.filter { $0 == ")" }.count
+            let hasUnclosedParen = openParens > closeParens
+            let nsPrev = NSRange(previousText.startIndex..<previousText.endIndex, in: previousText)
+            let prevEndsWithConnector = hasUnclosedParen || (ingPrevContinuationEndRegex?.firstMatch(in: previousText, range: nsPrev) != nil)
+
+            if prevEndsWithConnector {
+                return true
+            }
+            if measuredIngRegex?.firstMatch(in: rawCandidateLine, range: nsRaw) != nil ||
+               saltOrOptionalRegex?.firstMatch(in: rawCandidateLine, range: nsRaw) != nil {
+                return false
+            }
+            let nsClean = NSRange(cleanedCandidate.startIndex..<cleanedCandidate.endIndex, in: cleanedCandidate)
+            if ingContinuationStartRegex?.firstMatch(in: cleanedCandidate, range: nsClean) != nil {
+                return true
+            }
+            return false
+        }
 
         for line in lines {
             let cleanHeaderCandidate = line.trimmingCharacters(in: CharacterSet(charactersIn: "#*_-•▪◦▢▫: \t"))
@@ -136,14 +178,34 @@ enum RecipeExtractor {
 
             // Metadata line detection (Prep Time, Cook Time, Total Time, Yield/Servings)
             let lower = cleanHeaderCandidate.lowercased()
-            if lower.hasPrefix("prep time") || lower.hasPrefix("prep:") {
+            if lower.hasPrefix("prep and cook") || lower.hasPrefix("prep & cook") {
+                if let val = extractMetaColonValue(from: line) {
+                    totalTime = val
+                    continue
+                } else {
+                    let rest = cleanHeaderCandidate.replacingOccurrences(of: #"^(?:prep\s*(?:and|&)\s*cook(?:\s+time)?)\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespaces)
+                    if !rest.isEmpty && rest.count <= 32 && rest.contains(where: { $0.isNumber }) {
+                        totalTime = rest.lowercased()
+                        continue
+                    }
+                }
+            } else if lower.hasPrefix("prep time") || lower.hasPrefix("prep:") {
                 if let val = extractMetaColonValue(from: line) { prepTime = val; continue }
             } else if lower.hasPrefix("cook time") || lower.hasPrefix("cook:") {
                 if let val = extractMetaColonValue(from: line) { cookTime = val; continue }
             } else if lower.hasPrefix("total time") || lower.hasPrefix("total:") {
                 if let val = extractMetaColonValue(from: line) { totalTime = val; continue }
             } else if lower.hasPrefix("servings") || lower.hasPrefix("yield") || lower.hasPrefix("serves") || lower.hasPrefix("makes") {
-                if let val = extractMetaColonValue(from: line) { yield = val; continue }
+                if let val = extractMetaColonValue(from: line) {
+                    yield = val
+                    continue
+                } else if currentSection == .preamble && cleanHeaderCandidate.count <= 32 {
+                    let rest = cleanHeaderCandidate.replacingOccurrences(of: #"^(?:servings|yield|serves|makes)\s+"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespaces)
+                    if !rest.isEmpty && rest != cleanHeaderCandidate {
+                        yield = cleanHeaderCandidate.capitalized
+                        continue
+                    }
+                }
             }
 
             switch currentSection {
@@ -163,8 +225,11 @@ enum RecipeExtractor {
                    (measuredIngRegex?.firstMatch(in: line, range: nsLine) == nil) {
                     currentSection = .instructions
                     currentSubSection = nil
-                    let stepText = stripStepNumberPrefix(
-                        line.replacingOccurrences(of: #"^[-*•▪◦▢]\s*"#, with: "", options: .regularExpression)
+                    instructionsUseNumberedSteps = true
+                    let stepText = FractionFormatter.format(
+                        stripStepNumberPrefix(
+                            line.replacingOccurrences(of: #"^[-*•▪◦▢]\s*"#, with: "", options: .regularExpression)
+                        )
                     )
                     if !stepText.isEmpty {
                         let split = splitStepTitleAndText(stepText)
@@ -183,7 +248,13 @@ enum RecipeExtractor {
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                 )
                 if !itemText.isEmpty && itemText.count < 200 {
-                    ingredients.append(RecipeIngredient(text: itemText, section: currentSubSection))
+                    if let lastIng = ingredients.last,
+                       lastIng.section == currentSubSection,
+                       isIngredientContinuation(previousText: lastIng.text, rawCandidateLine: line, cleanedCandidate: itemText) {
+                        ingredients[ingredients.count - 1].text = FractionFormatter.format("\(lastIng.text) \(itemText)")
+                    } else {
+                        ingredients.append(RecipeIngredient(text: itemText, section: currentSubSection))
+                    }
                 }
             case .instructions:
                 let lowerLine = line.lowercased()
@@ -191,6 +262,23 @@ enum RecipeExtractor {
                     && !line.contains(where: { $0.isNumber }) {
                     currentSubSection = cleanHeaderCandidate
                     continue
+                }
+                let isNumberedStepLine = numberedStepRegex?.firstMatch(in: line, range: nsLine) != nil
+                let isBulletedStepLine = bulletPrefixRegex?.firstMatch(in: line, range: nsLine) != nil
+                if isNumberedStepLine {
+                    instructionsUseNumberedSteps = true
+                }
+                if !isNumberedStepLine && !isBulletedStepLine && !instructionStrings.isEmpty,
+                   instructionStrings.last?.section == currentSubSection {
+                    let prevText = instructionStrings[instructionStrings.count - 1].text
+                    let prevEndsSentence = prevText.hasSuffix(".") || prevText.hasSuffix("!") || prevText.hasSuffix("?") || prevText.hasSuffix("\"") || prevText.hasSuffix("”")
+                    if instructionsUseNumberedSteps || !prevEndsSentence {
+                        let continuationText = FractionFormatter.format(line.trimmingCharacters(in: .whitespacesAndNewlines))
+                        if !continuationText.isEmpty {
+                            instructionStrings[instructionStrings.count - 1].text = "\(prevText) \(continuationText)"
+                        }
+                        continue
+                    }
                 }
                 let stepText = FractionFormatter.format(
                     stripStepNumberPrefix(
@@ -222,8 +310,10 @@ enum RecipeExtractor {
                 let isSaltOrOpt = saltOrOptionalRegex?.firstMatch(in: line, range: nsLine) != nil
                 if isNumberedStep && (!isMeasuredIng || seenStep || fallbackIngs.count >= 2) {
                     seenStep = true
-                    let stepText = stripStepNumberPrefix(
-                        line.replacingOccurrences(of: #"^[-*•▪◦▢]\s*"#, with: "", options: .regularExpression)
+                    let stepText = FractionFormatter.format(
+                        stripStepNumberPrefix(
+                            line.replacingOccurrences(of: #"^[-*•▪◦▢]\s*"#, with: "", options: .regularExpression)
+                        )
                     )
                     if stepText.count >= 8 {
                         let split = splitStepTitleAndText(stepText)
@@ -231,10 +321,22 @@ enum RecipeExtractor {
                     }
                     continue
                 }
-                if !seenStep && (isMeasuredIng || isSaltOrOpt) {
-                    let itemText = line.replacingOccurrences(of: #"^(?:[-*•▪◦▢]|\[\s*[xX]?\s*\])\s*"#, with: "", options: .regularExpression)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !itemText.isEmpty && itemText.count < 180 {
+                if seenStep && !isNumberedStep && !fallbackSteps.isEmpty {
+                    let cont = FractionFormatter.format(line.trimmingCharacters(in: .whitespacesAndNewlines))
+                    if !cont.isEmpty {
+                        fallbackSteps[fallbackSteps.count - 1].text += " \(cont)"
+                    }
+                    continue
+                }
+                if !seenStep {
+                    let itemText = FractionFormatter.format(
+                        line.replacingOccurrences(of: #"^(?:[-*•▪◦▢]|\[\s*[xX]?\s*\])\s*"#, with: "", options: .regularExpression)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                    if !fallbackIngs.isEmpty,
+                       isIngredientContinuation(previousText: fallbackIngs[fallbackIngs.count - 1].text, rawCandidateLine: line, cleanedCandidate: itemText) {
+                        fallbackIngs[fallbackIngs.count - 1].text = FractionFormatter.format("\(fallbackIngs[fallbackIngs.count - 1].text) \(itemText)")
+                    } else if (isMeasuredIng || isSaltOrOpt) && !itemText.isEmpty && itemText.count < 180 {
                         fallbackIngs.append(RecipeIngredient(text: itemText, section: nil))
                     }
                 }
@@ -885,15 +987,18 @@ enum RecipeExtractor {
         let descPattern = #"(?:wprm-recipe-summary|tasty-recipes-description)[^>]*>(.*?)</(?:div|p|span)>"#
         let description = firstRegexMatch(pattern: descPattern, in: html).map { cleanText($0) }.flatMap { $0.isEmpty ? nil : $0 }
 
-        let ingPattern = #"<li[^>]*class=[\"'][^\"']*(?:wprm-recipe-ingredient|tasty-recipes-ingredients)[^\"']*[\"'][^>]*>(.*?)</li>"#
-        var rawIngs = allRegexMatches(pattern: ingPattern, in: html)
-        if rawIngs.isEmpty {
-            if let container = firstRegexMatch(pattern: #"tasty-recipes-ingredients[^>]*>(.*?)</(?:div|ul)>"#, in: html) {
-                rawIngs = allRegexMatches(pattern: #"<li[^>]*>(.*?)</li>"#, in: container)
+        var ingredients = extractDOMIngredientGroups(from: html)
+        if ingredients.isEmpty {
+            let ingPattern = #"<li[^>]*class=[\"'][^\"']*(?:wprm-recipe-ingredient|tasty-recipes-ingredients)[^\"']*[\"'][^>]*>(.*?)</li>"#
+            var rawIngs = allRegexMatches(pattern: ingPattern, in: html)
+            if rawIngs.isEmpty {
+                if let container = firstRegexMatch(pattern: #"tasty-recipes-ingredients[^>]*>(.*?)</(?:div|ul)>"#, in: html) {
+                    rawIngs = allRegexMatches(pattern: #"<li[^>]*>(.*?)</li>"#, in: container)
+                }
             }
+            ingredients = rawIngs.map { RecipeIngredient(text: cleanText($0), section: nil) }
+                .filter { !$0.text.isEmpty }
         }
-        let ingredients = rawIngs.map { RecipeIngredient(text: cleanText($0), section: nil) }
-            .filter { !$0.text.isEmpty }
 
         let instPattern = #"<(?:li|div|span)[^>]*class=[\"'][^\"']*(?:wprm-recipe-instruction-text|wprm-recipe-instruction|tasty-recipes-instructions)[^\"']*[\"'][^>]*>(.*?)</(?:li|div|span)>"#
         var rawSteps = allRegexMatches(pattern: instPattern, in: html)
@@ -928,6 +1033,343 @@ enum RecipeExtractor {
             instructions: instructions,
             nutrition: nil
         )
+    }
+
+    // MARK: - DOM Ingredient Section Backfill
+
+    /// Backfills ingredient `section` headers from the HTML DOM when JSON-LD or Microdata
+    /// returned a flat, ungrouped ingredient list (Schema.org `recipeIngredient` has no group structure).
+    static func enrichIngredientSections(for recipe: RecipeData, html: String) -> RecipeData {
+        guard !recipe.ingredients.isEmpty,
+              !recipe.ingredients.contains(where: { !($0.section ?? "").isEmpty }) else {
+            return recipe
+        }
+        let domItems = extractDOMIngredientGroups(from: html)
+        guard domItems.contains(where: { !($0.section ?? "").isEmpty }) else {
+            return recipe
+        }
+        let enriched = applyDOMIngredientSections(to: recipe.ingredients, domItems: domItems)
+        guard enriched.contains(where: { !($0.section ?? "").isEmpty }) else {
+            return recipe
+        }
+        var updated = recipe
+        updated.ingredients = enriched
+        return updated
+    }
+
+    /// Extracts `(text, section)` pairs from common recipe plugin DOM structures:
+    /// WP Recipe Maker (`.wprm-recipe-ingredient-group`), Tasty Recipes (`.tasty-recipes-ingredients`),
+    /// Mediavine Create (`.mv-create-ingredients`), and generic `.recipe-ingredients` containers.
+    static func extractDOMIngredientGroups(from html: String) -> [RecipeIngredient] {
+        // Strategy A: WP Recipe Maker explicit ingredient groups
+        if html.range(of: "wprm-recipe-ingredient-group", options: .caseInsensitive) != nil {
+            let wprm = extractWPRMIngredientGroups(from: html)
+            if !wprm.isEmpty {
+                return wprm
+            }
+        }
+
+        // Strategy B: Tasty Recipes, Mediavine Create, and generic ingredient containers
+        // with interleaved headings (h2-h6 or <p><strong>...</strong></p>) and <li> items.
+        let containerPatterns = [
+            #"<div[^>]*class=[\"'][^\"']*tasty-recipes?-ingredients-body[^\"']*[\"'][^>]*>"#,
+            #"<div[^>]*class=[\"'][^\"']*tasty-recipes?-ingredients[^\"']*[\"'][^>]*>"#,
+            #"<div[^>]*class=[\"'][^\"']*mv-create-ingredients[^\"']*[\"'][^>]*>"#,
+            #"<div[^>]*class=[\"'][^\"']*ersIngredients[^\"']*[\"'][^>]*>"#,
+            #"<div[^>]*class=[\"'][^\"']*recipe-ingredients[^\"']*[\"'][^>]*>"#
+        ]
+        for pattern in containerPatterns {
+            if let block = extractBalancedDivBlock(matchingOpeningPattern: pattern, in: html) {
+                let items = extractHeadingGroupedListItems(from: block)
+                if items.contains(where: { !($0.section ?? "").isEmpty }) {
+                    return items
+                }
+            }
+        }
+
+        return []
+    }
+
+    private static func extractWPRMIngredientGroups(from html: String) -> [RecipeIngredient] {
+        // Narrow to the WPRM ingredients container if present so instruction group names never leak in.
+        let slice: String
+        if let ingBlock = extractBalancedDivBlock(
+            matchingOpeningPattern: #"<div[^>]*class=[\"'][^\"']*wprm-recipe-ingredients-container[^\"']*[\"'][^>]*>"#,
+            in: html
+        ) {
+            slice = ingBlock
+        } else if let startRange = html.range(of: "wprm-recipe-ingredient-group", options: .caseInsensitive) {
+            // Back up to the opening `<div` of the first group
+            let prefix = html[..<startRange.lowerBound]
+            let blockStart = prefix.range(of: "<div", options: [.backwards, .caseInsensitive])?.lowerBound ?? startRange.lowerBound
+            let tail = html[blockStart...]
+            if let stopRange = tail.range(of: "wprm-recipe-instructions-container", options: .caseInsensitive)
+                ?? tail.range(of: "wprm-recipe-instruction-group", options: .caseInsensitive)
+                ?? tail.range(of: "wprm-recipe-notes-container", options: .caseInsensitive) {
+                slice = String(tail[..<stopRange.lowerBound])
+            } else {
+                slice = String(tail)
+            }
+        } else {
+            return []
+        }
+
+        enum Token {
+            case groupStart
+            case groupName(String)
+            case ingredient(String)
+        }
+
+        var events: [(location: Int, token: Token)] = []
+        let nsRange = NSRange(slice.startIndex..<slice.endIndex, in: slice)
+
+        if let groupRe = try? NSRegularExpression(
+            pattern: #"<div[^>]*class=[\"'][^\"']*wprm-recipe-ingredient-group\b[^\"']*[\"'][^>]*>"#,
+            options: [.caseInsensitive]
+        ) {
+            for m in groupRe.matches(in: slice, range: nsRange) {
+                events.append((m.range.location, .groupStart))
+            }
+        }
+
+        if let nameRe = try? NSRegularExpression(
+            pattern: #"<([a-zA-Z0-9]+)[^>]*class=[\"'][^\"']*wprm-recipe-group-name[^\"']*[\"'][^>]*>(.*?)</\1>"#,
+            options: [.dotMatchesLineSeparators, .caseInsensitive]
+        ) {
+            for m in nameRe.matches(in: slice, range: nsRange) {
+                if m.numberOfRanges > 2, let r = Range(m.range(at: 2), in: slice) {
+                    let cleaned = cleanDOMSectionHeader(String(slice[r]))
+                    if let cleaned {
+                        events.append((m.range.location, .groupName(cleaned)))
+                    }
+                }
+            }
+        }
+
+        if let ingRe = try? NSRegularExpression(
+            pattern: #"<li[^>]*class=[\"'][^\"']*wprm-recipe-ingredient\b[^\"']*[\"'][^>]*>(.*?)</li>"#,
+            options: [.dotMatchesLineSeparators, .caseInsensitive]
+        ) {
+            for m in ingRe.matches(in: slice, range: nsRange) {
+                if m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: slice) {
+                    let text = cleanText(String(slice[r]))
+                    if !text.isEmpty {
+                        events.append((m.range.location, .ingredient(text)))
+                    }
+                }
+            }
+        }
+
+        events.sort { $0.location < $1.location }
+
+        var result: [RecipeIngredient] = []
+        var currentSection: String? = nil
+        for event in events {
+            switch event.token {
+            case .groupStart:
+                currentSection = nil
+            case .groupName(let name):
+                currentSection = name
+            case .ingredient(let text):
+                result.append(RecipeIngredient(text: text, section: currentSection))
+            }
+        }
+        return result
+    }
+
+    private static func extractHeadingGroupedListItems(from containerHTML: String) -> [RecipeIngredient] {
+        enum Token {
+            case heading(String)
+            case item(String)
+        }
+
+        var events: [(location: Int, token: Token)] = []
+        let nsRange = NSRange(containerHTML.startIndex..<containerHTML.endIndex, in: containerHTML)
+
+        if let hRe = try? NSRegularExpression(
+            pattern: #"<h([2-6])[^>]*>(.*?)</h\1>"#,
+            options: [.dotMatchesLineSeparators, .caseInsensitive]
+        ) {
+            for m in hRe.matches(in: containerHTML, range: nsRange) {
+                if m.numberOfRanges > 2, let r = Range(m.range(at: 2), in: containerHTML) {
+                    if let name = cleanDOMSectionHeader(String(containerHTML[r])) {
+                        events.append((m.range.location, .heading(name)))
+                    }
+                }
+            }
+        }
+
+        if let pStrongRe = try? NSRegularExpression(
+            pattern: #"<p[^>]*>\s*<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>\s*</p>"#,
+            options: [.dotMatchesLineSeparators, .caseInsensitive]
+        ) {
+            for m in pStrongRe.matches(in: containerHTML, range: nsRange) {
+                if m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: containerHTML) {
+                    if let name = cleanDOMSectionHeader(String(containerHTML[r])) {
+                        events.append((m.range.location, .heading(name)))
+                    }
+                }
+            }
+        }
+
+        if let liRe = try? NSRegularExpression(
+            pattern: #"<li[^>]*>(.*?)</li>"#,
+            options: [.dotMatchesLineSeparators, .caseInsensitive]
+        ) {
+            for m in liRe.matches(in: containerHTML, range: nsRange) {
+                if m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: containerHTML) {
+                    let text = cleanText(String(containerHTML[r]))
+                    if !text.isEmpty {
+                        events.append((m.range.location, .item(text)))
+                    }
+                }
+            }
+        }
+
+        events.sort { $0.location < $1.location }
+
+        var result: [RecipeIngredient] = []
+        var currentSection: String? = nil
+        for event in events {
+            switch event.token {
+            case .heading(let name):
+                currentSection = name
+            case .item(let text):
+                result.append(RecipeIngredient(text: text, section: currentSection))
+            }
+        }
+        return result
+    }
+
+    /// Extracts the balanced `<div>...</div>` substring starting at the first match of `pattern`.
+    private static func extractBalancedDivBlock(matchingOpeningPattern pattern: String, in html: String) -> String? {
+        guard let openRe = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]),
+              let divTagRe = try? NSRegularExpression(pattern: #"<(/?)div\b[^>]*>"#, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let fullRange = NSRange(html.startIndex..<html.endIndex, in: html)
+        guard let firstMatch = openRe.firstMatch(in: html, range: fullRange),
+              let startIdx = Range(firstMatch.range, in: html)?.lowerBound else {
+            return nil
+        }
+        let searchRange = NSRange(startIdx..<html.endIndex, in: html)
+        var depth = 0
+        for m in divTagRe.matches(in: html, range: searchRange) {
+            let isClosing = m.range(at: 1).length > 0
+            depth += isClosing ? -1 : 1
+            if depth == 0, let endIdx = Range(m.range, in: html)?.upperBound {
+                return String(html[startIdx..<endIdx])
+            }
+        }
+        return nil
+    }
+
+    private static func cleanDOMSectionHeader(_ rawHTML: String) -> String? {
+        let cleaned = cleanText(rawHTML)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ":#* -–—\t"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.count <= 65 else { return nil }
+        let lower = cleaned.lowercased()
+        if lower == "ingredients" || lower == "ingredient" || lower == "shopping list" {
+            return nil
+        }
+        return cleaned
+    }
+
+    /// Maps DOM-extracted ingredient sections onto a flat ingredient list from JSON-LD or Microdata.
+    static func applyDOMIngredientSections(
+        to ingredients: [RecipeIngredient],
+        domItems: [RecipeIngredient]
+    ) -> [RecipeIngredient] {
+        guard !ingredients.isEmpty,
+              domItems.contains(where: { !($0.section ?? "").isEmpty }) else {
+            return ingredients
+        }
+
+        let ingWords = ingredients.map { normalizedMatchWords($0.text) }
+        let domWords = domItems.map { normalizedMatchWords($0.text) }
+
+        // Fast path: identical count -> verify overall similarity then zip sections directly.
+        if ingredients.count == domItems.count {
+            var matches = 0
+            for i in ingredients.indices {
+                if ingredientWordsMatch(ingWords[i], domWords[i]) {
+                    matches += 1
+                }
+            }
+            if Double(matches) / Double(ingredients.count) >= 0.6 {
+                return ingredients.indices.map { i in
+                    RecipeIngredient(text: ingredients[i].text, section: domItems[i].section)
+                }
+            }
+        }
+
+        // Fallback path: forward-cursor best match when DOM and JSON-LD counts differ slightly.
+        var assigned: [String?] = Array(repeating: nil, count: ingredients.count)
+        var matchedCount = 0
+        var domCursor = 0
+
+        for i in ingredients.indices {
+            let windowEnd = min(domItems.count, domCursor + 5)
+            var bestIdx: Int? = nil
+            var bestScore: Double = 0.0
+
+            if domCursor < windowEnd {
+                for j in domCursor..<windowEnd {
+                    let score = wordOverlapScore(ingWords[i], domWords[j])
+                    if score > bestScore {
+                        bestScore = score
+                        bestIdx = j
+                    }
+                }
+            }
+
+            if let j = bestIdx, bestScore >= 0.4 {
+                assigned[i] = domItems[j].section
+                matchedCount += 1
+                domCursor = j + 1
+            }
+        }
+
+        guard Double(matchedCount) / Double(ingredients.count) >= 0.5 else {
+            return ingredients
+        }
+
+        // Fill isolated unmatched gaps that are sandwiched inside the same section.
+        for i in assigned.indices where assigned[i] == nil {
+            let prev = i > 0 ? assigned[i - 1] : nil
+            let next = i + 1 < assigned.count ? assigned[i + 1] : nil
+            if let prev, prev == next {
+                assigned[i] = prev
+            }
+        }
+
+        return ingredients.indices.map { i in
+            RecipeIngredient(text: ingredients[i].text, section: assigned[i])
+        }
+    }
+
+    private static func normalizedMatchWords(_ text: String) -> Set<String> {
+        let lower = text.lowercased()
+        let scalars = lower.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
+        let words = String(scalars)
+            .split(separator: " ")
+            .map(String.init)
+            .filter { $0.count >= 2 }
+        return Set(words)
+    }
+
+    private static func wordOverlapScore(_ a: Set<String>, _ b: Set<String>) -> Double {
+        guard !a.isEmpty, !b.isEmpty else { return 0.0 }
+        let inter = a.intersection(b).count
+        guard inter > 0 else { return 0.0 }
+        let denom = min(a.count, b.count)
+        return Double(inter) / Double(denom)
+    }
+
+    private static func ingredientWordsMatch(_ a: Set<String>, _ b: Set<String>) -> Bool {
+        if a.isEmpty || b.isEmpty { return false }
+        return wordOverlapScore(a, b) >= 0.4
     }
 
     // MARK: - Duration Helpers
@@ -1000,9 +1442,9 @@ enum RecipeExtractor {
         return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Strips leading step prefixes like "1. ", "Step 1: ", "1) ".
+    /// Strips leading step prefixes like "1. ", "Step 1: ", "1) ", "1 ".
     static func stripStepNumberPrefix(_ str: String) -> String {
-        let pattern = #"^(?:Step\s*\d+[\s:.-]*|\d+\s*[.):-]\s*)"#
+        let pattern = #"^(?:Step\s*\d+[\s:.-]*|\d+\s*[.):-]\s*|\d+\s+)"#
         return str.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }

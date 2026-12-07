@@ -69,6 +69,12 @@ struct StashItem: Codable, Identifiable, Hashable {
         metadata?.recipe
     }
 
+    /// The structured nature/biogeography data attached to this item, if any.
+    var nature: NatureData? {
+        guard let n = metadata?.nature, n.hasContent else { return nil }
+        return n
+    }
+
     var shortID: String {
         if id.count > 10 {
             return String(id.prefix(10))

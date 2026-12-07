@@ -186,9 +186,262 @@ func installFieldEditorInterceptor(on window: NSWindow) {
        window.delegate === existing {
         return
     }
+    suppressToolbarFocusRings(in: window)
     let interceptor = FieldEditorInterceptor(wrapping: currentDelegate)
     installedInterceptors[key] = interceptor
     window.delegate = interceptor
+}
+
+// MARK: - Global Focus Ring Suppression
+
+private func isAllowedTextInputView(_ view: AnyObject?) -> Bool {
+    guard let v = view as? NSView else { return false }
+    if v is NSTextField || v is NSTextView { return true }
+    let c = v.className
+    return c.contains("FieldEditor") || c.contains("TextView") || c.contains("TextField")
+}
+
+private func swizzleMethod(cls: AnyClass, orig: Selector, swiz: Selector) {
+    guard let origMethod = class_getInstanceMethod(cls, orig),
+          let swizMethod = class_getInstanceMethod(cls, swiz) else {
+        return
+    }
+    method_exchangeImplementations(origMethod, swizMethod)
+}
+
+@MainActor
+private var swizzledFocusRingClassNames = Set<String>()
+
+@MainActor
+func swizzleDynamicFocusRingClasses() {
+    var count: UInt32 = 0
+    if let list = objc_copyClassList(&count) {
+        let classes = UnsafeBufferPointer(start: list, count: Int(count))
+        for cls in classes {
+            let name = NSStringFromClass(cls)
+            if name.contains("FocusRingView") && !swizzledFocusRingClassNames.contains(name) {
+                swizzledFocusRingClassNames.insert(name)
+                if let m = class_getInstanceMethod(cls, #selector(getter: NSView.focusRingMaskBounds)) {
+                    let blk: @convention(block) (AnyObject) -> NSRect = { _ in .zero }
+                    method_setImplementation(m, imp_implementationWithBlock(blk))
+                }
+                if let m = class_getInstanceMethod(cls, #selector(NSView.drawFocusRingMask)) {
+                    let blk: @convention(block) (AnyObject) -> Void = { _ in }
+                    method_setImplementation(m, imp_implementationWithBlock(blk))
+                }
+            }
+        }
+        free(UnsafeMutableRawPointer(mutating: list))
+    }
+}
+
+/// Suppresses focus rings and first-responder capture on toolbar controls,
+/// including AppKit-managed items like NavigationSplitView's toggleSidebar
+/// button whose `NSToolbarItem.view` is nil and lives inside `NSToolbarView`.
+@MainActor
+func suppressToolbarFocusRings(in window: NSWindow) {
+    if let toolbar = window.toolbar {
+        for item in toolbar.items {
+            if let view = item.view {
+                suppressFocusRingsInHierarchy(view)
+            }
+        }
+    }
+    if let themeFrame = window.contentView?.superview {
+        suppressToolbarContainers(in: themeFrame)
+    }
+}
+
+@MainActor
+private func suppressToolbarContainers(in view: NSView) {
+    let name = view.className
+    if name.contains("Toolbar") {
+        suppressFocusRingsInHierarchy(view)
+        return
+    }
+    // Avoid descending into the window's main contentView; only inspect
+    // titlebar/chrome subviews on NSThemeFrame.
+    if view === view.window?.contentView {
+        return
+    }
+    for subview in view.subviews {
+        suppressToolbarContainers(in: subview)
+    }
+}
+
+@MainActor
+private func suppressFocusRingsInHierarchy(_ view: NSView) {
+    let name = view.className
+    if name.contains("FocusRingView") {
+        view.isHidden = true
+    }
+    if !isAllowedTextInputView(view) {
+        view.focusRingType = .none
+        if let control = view as? NSControl {
+            control.refusesFirstResponder = true
+        }
+    }
+    for subview in view.subviews {
+        suppressFocusRingsInHierarchy(subview)
+    }
+}
+
+@MainActor
+private var hasSwizzledFocusRing = false
+
+extension NSView {
+    @MainActor
+    static func swizzleFocusRingTypeOnce() {
+        guard !hasSwizzledFocusRing else { return }
+        hasSwizzledFocusRing = true
+
+        // 1. Swizzle NSView
+        swizzleMethod(
+            cls: NSView.self,
+            orig: #selector(getter: NSView.focusRingType),
+            swiz: #selector(getter: NSView.swizzled_focusRingType)
+        )
+        swizzleMethod(
+            cls: NSView.self,
+            orig: #selector(getter: NSView.focusRingMaskBounds),
+            swiz: #selector(getter: NSView.swizzled_focusRingMaskBounds)
+        )
+        swizzleMethod(
+            cls: NSView.self,
+            orig: #selector(NSView.drawFocusRingMask),
+            swiz: #selector(NSView.swizzled_drawFocusRingMask)
+        )
+
+        // 2. Swizzle NSControl
+        swizzleMethod(
+            cls: NSControl.self,
+            orig: #selector(getter: NSControl.focusRingType),
+            swiz: #selector(getter: NSControl.swizzled_control_focusRingType)
+        )
+        swizzleMethod(
+            cls: NSControl.self,
+            orig: #selector(getter: NSControl.focusRingMaskBounds),
+            swiz: #selector(getter: NSControl.swizzled_control_focusRingMaskBounds)
+        )
+        swizzleMethod(
+            cls: NSControl.self,
+            orig: #selector(NSControl.drawFocusRingMask),
+            swiz: #selector(NSControl.swizzled_control_drawFocusRingMask)
+        )
+
+        // 3. Swizzle NSCell
+        swizzleMethod(
+            cls: NSCell.self,
+            orig: #selector(getter: NSCell.focusRingType),
+            swiz: #selector(getter: NSCell.swizzled_cell_focusRingType)
+        )
+
+        // 4. Swizzle SwiftUI.KeyViewProxy designatedFocusRingView
+        if let keyProxyCls = NSClassFromString("SwiftUI.KeyViewProxy") {
+            let desSel = Selector(("designatedFocusRingView"))
+            if let method = class_getInstanceMethod(keyProxyCls, desSel) {
+                let blk: @convention(block) (AnyObject) -> AnyObject? = { _ in nil }
+                method_setImplementation(method, imp_implementationWithBlock(blk))
+            }
+        }
+
+        // 5. Swizzle all FocusRingView classes currently loaded
+        swizzleDynamicFocusRingClasses()
+
+        // 6. Swizzle _NSAutomaticFocusRing showForView: and showForView:forceRect:isAccessibilityRequest:
+        if let afClass = NSClassFromString("_NSAutomaticFocusRing") {
+            typealias Show1Fn = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
+            typealias Show2Fn = @convention(c) (AnyObject, Selector, AnyObject?, NSRect, Bool) -> Void
+            var origShow1Imp: IMP?
+            var origShow2Imp: IMP?
+
+            let b1: @convention(block) (AnyObject, AnyObject?) -> Void = { meta, view in
+                if isAllowedTextInputView(view) {
+                    if let imp = origShow1Imp {
+                        let fn = unsafeBitCast(imp, to: Show1Fn.self)
+                        fn(meta, Selector(("showForView:")), view)
+                    }
+                } else {
+                    _ = (meta as AnyObject).perform(Selector(("_clearOldFocusRing")))
+                    if let v = view {
+                        _ = (meta as AnyObject).perform(Selector(("hideForView:")), with: v)
+                    }
+                }
+            }
+
+            let b2: @convention(block) (AnyObject, AnyObject?, NSRect, Bool) -> Void = { meta, view, rect, a11y in
+                if isAllowedTextInputView(view) {
+                    if let imp = origShow2Imp {
+                        let fn = unsafeBitCast(imp, to: Show2Fn.self)
+                        fn(meta, Selector(("showForView:forceRect:isAccessibilityRequest:")), view, rect, a11y)
+                    }
+                } else {
+                    _ = (meta as AnyObject).perform(Selector(("_clearOldFocusRing")))
+                    if let v = view {
+                        _ = (meta as AnyObject).perform(Selector(("hideForView:")), with: v)
+                    }
+                }
+            }
+
+            if let m1 = class_getClassMethod(afClass, Selector(("showForView:"))) {
+                origShow1Imp = method_setImplementation(m1, imp_implementationWithBlock(b1))
+            }
+            if let m2 = class_getClassMethod(afClass, Selector(("showForView:forceRect:isAccessibilityRequest:"))) {
+                origShow2Imp = method_setImplementation(m2, imp_implementationWithBlock(b2))
+            }
+        }
+    }
+
+    @objc var swizzled_focusRingType: NSFocusRingType {
+        if isAllowedTextInputView(self) {
+            return self.swizzled_focusRingType
+        }
+        return .none
+    }
+
+    @objc var swizzled_focusRingMaskBounds: NSRect {
+        if isAllowedTextInputView(self) {
+            return self.swizzled_focusRingMaskBounds
+        }
+        return .zero
+    }
+
+    @objc func swizzled_drawFocusRingMask() {
+        if isAllowedTextInputView(self) {
+            self.swizzled_drawFocusRingMask()
+        }
+    }
+}
+
+extension NSControl {
+    @objc var swizzled_control_focusRingType: NSFocusRingType {
+        if isAllowedTextInputView(self) {
+            return self.swizzled_control_focusRingType
+        }
+        return .none
+    }
+
+    @objc var swizzled_control_focusRingMaskBounds: NSRect {
+        if isAllowedTextInputView(self) {
+            return self.swizzled_control_focusRingMaskBounds
+        }
+        return .zero
+    }
+
+    @objc func swizzled_control_drawFocusRingMask() {
+        if isAllowedTextInputView(self) {
+            self.swizzled_control_drawFocusRingMask()
+        }
+    }
+}
+
+extension NSCell {
+    @objc var swizzled_cell_focusRingType: NSFocusRingType {
+        if self is NSTextFieldCell || self.className.contains("TextField") {
+            return self.swizzled_cell_focusRingType
+        }
+        return .none
+    }
 }
 
 

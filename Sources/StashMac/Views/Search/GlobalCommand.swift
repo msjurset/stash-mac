@@ -29,7 +29,7 @@ public enum GlobalAction: Sendable {
 }
 
 public let builtInGlobalCommands: [GlobalCommand] = [
-    GlobalCommand(name: "phone", description: "Send selected item to phone (push & QR)", icon: "iphone.and.arrow.forward", action: .sendToPhone),
+    GlobalCommand(name: "phone", description: "Send selected item to phone or tablet (push & QR)", icon: "ipad.and.iphone", action: .sendToPhone),
     GlobalCommand(name: "stats", description: "Show library statistics", icon: "chart.bar", action: .showStats),
     GlobalCommand(name: "check", description: "Run health check", icon: "checkmark.shield", action: .showCheck),
     GlobalCommand(name: "logs", description: "View capture logs", icon: "doc.text", action: .showLogs),

@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import WebKit
+import UniformTypeIdentifiers
 
 /// Lightweight read-only WKWebView wrapper used inside the Recipe Verification Wizard
 /// so URL-captured recipes (or recipes with a `sourceURL`) can be verified directly
@@ -75,12 +76,17 @@ struct IngredientVerificationWizardView: View {
     @State private var activeIndex: Int = 0
     @State private var inlineEditingIndex: Int? = nil
     @State private var inlineFocusTrigger: Int = 0
+    @State private var draggedIngredientID: UUID? = nil
+    @State private var editingSectionStartIndex: Int? = nil
+    @State private var editingSectionDraft: String = ""
+    @State private var sectionFocusTrigger: Int = 0
 
     // Phase 2: Instructions (Steps) state
     @State private var draftInstructions: [EditableInstruction]
     @State private var activeStepIndex: Int = 0
     @State private var inlineEditingStepIndex: Int? = nil
     @State private var inlineStepFocusTrigger: Int = 0
+    @State private var draggedStepID: UUID? = nil
 
     // Left reference pane state
     @State private var selectedPhotoIndex: Int = 0
@@ -286,8 +292,8 @@ struct IngredientVerificationWizardView: View {
                     statusBadge
                 }
                 Text(stage == .ingredients
-                     ? "Double-click scan to zoom on point, drag or use ←↑↓→ to pan. Double-click any ingredient row to edit inline."
-                     : "Review instruction steps, temperatures, times, and fractions. Double-click any step card to edit inline.")
+                     ? "Double-click scan to zoom on point, drag or use ←↑↓→ to pan. Drag rows to reorder, or double-click any row to edit inline."
+                     : "Review instruction steps, temperatures, times, and fractions. Drag steps to reorder, or double-click any step card to edit inline.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -804,11 +810,20 @@ struct IngredientVerificationWizardView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(Array(draftIngredients.enumerated()), id: \.element.id) { idx, ing in
+                            let trimmedSec = ing.section?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let prevSec = idx > 0 ? draftIngredients[idx - 1].section?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+                            if let sec = trimmedSec, !sec.isEmpty, (idx == 0 || sec != prevSec) {
+                                ingredientSectionHeaderRow(startIndex: idx, title: sec)
+                            }
                             ingredientRow(index: idx, item: ing)
                                 .id(ing.id)
                         }
                     }
                     .padding(14)
+                }
+                .onDrop(of: [UTType.text], isTargeted: nil) { _ in
+                    draggedIngredientID = nil
+                    return false
                 }
                 .onChange(of: activeIndex) { _, newIdx in
                     if newIdx >= 0 && newIdx < draftIngredients.count {
@@ -840,6 +855,33 @@ struct IngredientVerificationWizardView: View {
                 draftIngredients[index].text = newValue
             }
         )
+    }
+
+    private func ingredientSectionBinding(for index: Int) -> Binding<String> {
+        Binding(
+            get: {
+                guard index >= 0 && index < draftIngredients.count else { return "" }
+                return draftIngredients[index].section ?? ""
+            },
+            set: { newValue in
+                guard index >= 0 && index < draftIngredients.count else { return }
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                draftIngredients[index].section = trimmed.isEmpty ? nil : newValue
+            }
+        )
+    }
+
+    private var existingIngredientSections: [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for row in draftIngredients {
+            if let sec = row.section?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !sec.isEmpty,
+               seen.insert(sec).inserted {
+                result.append(sec)
+            }
+        }
+        return result
     }
 
     private var activeIngredientSpotlight: some View {
@@ -894,16 +936,27 @@ struct IngredientVerificationWizardView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 FilterField(
                     placeholder: "Ingredient quantity, unit, and name…",
                     text: ingredientTextBinding(for: activeIndex),
+                    font: .systemFont(ofSize: 15, weight: .medium),
+                    wraps: true,
                     onSubmit: {
                         inlineEditingIndex = nil
                         confirmAndAdvanceIngredient()
                     }
                 )
-                .font(.system(size: 15, weight: .medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.secondary.opacity(0.28), lineWidth: 1)
+                )
 
                 Button {
                     inlineEditingIndex = nil
@@ -953,16 +1006,247 @@ struct IngredientVerificationWizardView: View {
                 .foregroundStyle(.orange)
                 .focusable(false)
             }
+
+            // Section / group assignment bar
+            HStack(spacing: 6) {
+                Text("Section:")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                FilterField(
+                    placeholder: "e.g. Pork, Gravy (optional)",
+                    text: ingredientSectionBinding(for: activeIndex),
+                    font: .systemFont(ofSize: 12, weight: .medium),
+                    onSubmit: {
+                        if let sec = draftIngredients[activeIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                            draftIngredients[activeIndex].section = sec.isEmpty ? nil : sec
+                        }
+                    }
+                )
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .frame(width: 170)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .strokeBorder(Color.secondary.opacity(0.24), lineWidth: 1)
+                )
+
+                if activeIndex + 1 < draftIngredients.count {
+                    Button {
+                        let sec = draftIngredients[activeIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let normalized = (sec?.isEmpty == false) ? sec : nil
+                        draftIngredients[activeIndex].section = normalized
+                        Self.applySectionDownward(&draftIngredients, from: activeIndex, section: normalized)
+                    } label: {
+                        Label("Fill Down", systemImage: "arrow.down.to.line")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .focusable(false)
+                    .help("Apply this section (or clear it) for all ingredients below this row")
+                }
+
+                if (draftIngredients[activeIndex].section ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+                    Button {
+                        draftIngredients[activeIndex].section = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help("Clear section on this ingredient")
+                }
+
+                let existing = existingIngredientSections
+                if !existing.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(existing, id: \.self) { sec in
+                                let isSelected = draftIngredients[activeIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines) == sec
+                                Button {
+                                    draftIngredients[activeIndex].section = isSelected ? nil : sec
+                                } label: {
+                                    Text(sec)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            isSelected ? Color.orange.opacity(0.24) : Color.primary.opacity(0.07),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(isSelected ? .orange : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .focusable(false)
+                                .help(isSelected ? "Remove section \(sec)" : "Assign section \(sec)")
+                            }
+                        }
+                    }
+                }
+            }
         }
         .padding(14)
         .background(Color.orange.opacity(0.07))
     }
 
+    private func ingredientSectionHeaderRow(startIndex: Int, title: String) -> some View {
+        let isEditing = editingSectionStartIndex == startIndex
+        return HStack(spacing: 8) {
+            Image(systemName: "tag.fill")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.orange.opacity(0.85))
+
+            if isEditing {
+                FilterField(
+                    placeholder: "Section name…",
+                    text: $editingSectionDraft,
+                    font: .systemFont(ofSize: 12, weight: .bold),
+                    autoFocus: true,
+                    focusTrigger: sectionFocusTrigger,
+                    onSubmit: {
+                        commitSectionRename(from: startIndex)
+                    },
+                    onKey: { key in
+                        if key == .escape {
+                            editingSectionStartIndex = nil
+                            return true
+                        }
+                        return false
+                    },
+                    onEndEditing: {
+                        if editingSectionStartIndex == startIndex {
+                            commitSectionRename(from: startIndex)
+                        }
+                    }
+                )
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .frame(maxWidth: 220)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .strokeBorder(Color.orange, lineWidth: 1.2)
+                )
+            } else {
+                Text(title)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.orange)
+                    .onTapGesture {
+                        editingSectionDraft = title
+                        editingSectionStartIndex = startIndex
+                        sectionFocusTrigger += 1
+                    }
+                    .help("Click to rename this ingredient section")
+            }
+
+            Rectangle()
+                .fill(Color.orange.opacity(0.2))
+                .frame(height: 1)
+
+            if !isEditing {
+                Button {
+                    editingSectionDraft = title
+                    editingSectionStartIndex = startIndex
+                    sectionFocusTrigger += 1
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .help("Rename section")
+
+                Button {
+                    Self.clearContiguousSection(&draftIngredients, startingAt: startIndex)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .help("Remove section header from this group")
+            }
+        }
+        .padding(.top, startIndex == 0 ? 2 : 10)
+        .padding(.bottom, 2)
+        .padding(.horizontal, 4)
+    }
+
+    private func commitSectionRename(from startIndex: Int) {
+        let trimmed = editingSectionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            Self.clearContiguousSection(&draftIngredients, startingAt: startIndex)
+        } else {
+            Self.renameContiguousSection(&draftIngredients, startingAt: startIndex, to: trimmed)
+        }
+        editingSectionStartIndex = nil
+    }
+
+    /// Sets `section` on `items[startIndex...]` so the user can bucket a flat list in two clicks.
+    static func applySectionDownward(
+        _ items: inout [EditableIngredient],
+        from startIndex: Int,
+        section: String?
+    ) {
+        guard startIndex >= 0 && startIndex < items.count else { return }
+        let normalized = section?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = (normalized?.isEmpty == false) ? normalized : nil
+        for i in startIndex..<items.count {
+            items[i].section = value
+        }
+    }
+
+    /// Renames all contiguous rows starting at `startIndex` that share its section.
+    static func renameContiguousSection(
+        _ items: inout [EditableIngredient],
+        startingAt startIndex: Int,
+        to newName: String
+    ) {
+        guard startIndex >= 0 && startIndex < items.count else { return }
+        let target = items[startIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replacement: String? = cleaned.isEmpty ? nil : cleaned
+        var i = startIndex
+        while i < items.count {
+            let cur = items[i].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cur != target { break }
+            items[i].section = replacement
+            i += 1
+        }
+    }
+
+    /// Clears the section on all contiguous rows starting at `startIndex` that share its section.
+    static func clearContiguousSection(
+        _ items: inout [EditableIngredient],
+        startingAt startIndex: Int
+    ) {
+        renameContiguousSection(&items, startingAt: startIndex, to: "")
+    }
+
     private func ingredientRow(index: Int, item: EditableIngredient) -> some View {
         let isCurrent = index == activeIndex
         let isInlineEditing = inlineEditingIndex == index
+        let isBeingDragged = draggedIngredientID == item.id
 
         return HStack(spacing: 10) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .frame(width: 14)
+                .help("Drag to reorder ingredient")
+
             Button {
                 draftIngredients[index].text = FractionFormatter.format(draftIngredients[index].text)
                 draftIngredients[index].isConfirmed.toggle()
@@ -989,6 +1273,7 @@ struct IngredientVerificationWizardView: View {
                     placeholder: "Edit ingredient…",
                     text: ingredientTextBinding(for: index),
                     font: .systemFont(ofSize: 14, weight: .medium),
+                    wraps: true,
                     autoFocus: true,
                     focusTrigger: inlineFocusTrigger,
                     onSubmit: {
@@ -1022,6 +1307,7 @@ struct IngredientVerificationWizardView: View {
                 Text(item.text)
                     .font(.system(size: 14, weight: isCurrent ? .semibold : .regular))
                     .foregroundStyle(item.isConfirmed ? .primary : (item.hasOCRSuspicion ? Color.orange : .primary))
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -1032,6 +1318,52 @@ struct IngredientVerificationWizardView: View {
                     .padding(.vertical, 2)
                     .background(Color.orange.opacity(0.18), in: Capsule())
                     .foregroundStyle(.orange)
+            }
+
+            if draftIngredients.count > 1 {
+                HStack(spacing: 2) {
+                    if index > 0 {
+                        Button {
+                            mergeIngredientWithPrevious(at: index)
+                        } label: {
+                            Image(systemName: "arrow.turn.left.up")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .help("Merge (concatenate) this line into the ingredient above")
+                    }
+
+                    Button {
+                        moveIngredient(from: index, to: index - 1)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .disabled(index <= 0)
+                    .opacity(index <= 0 ? 0.3 : 0.85)
+                    .help("Move ingredient up")
+
+                    Button {
+                        moveIngredient(from: index, to: index + 1)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .disabled(index + 1 >= draftIngredients.count)
+                    .opacity(index + 1 >= draftIngredients.count ? 0.3 : 0.85)
+                    .help("Move ingredient down")
+                }
             }
 
             Button {
@@ -1061,6 +1393,7 @@ struct IngredientVerificationWizardView: View {
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(isCurrent ? Color.orange : (item.hasOCRSuspicion && !item.isConfirmed ? Color.orange.opacity(0.45) : Color.clear), lineWidth: isCurrent ? 1.5 : 1)
         )
+        .opacity(isBeingDragged ? 0.55 : 1.0)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             activeIndex = index
@@ -1073,6 +1406,84 @@ struct IngredientVerificationWizardView: View {
             }
             activeIndex = index
         }
+        .onDrag {
+            inlineEditingIndex = nil
+            draggedIngredientID = item.id
+            return NSItemProvider(object: item.id.uuidString as NSString)
+        }
+        .onDrop(
+            of: [UTType.text],
+            delegate: IngredientReorderDropDelegate(
+                targetItem: item,
+                items: $draftIngredients,
+                activeIndex: $activeIndex,
+                inlineEditingIndex: $inlineEditingIndex,
+                draggedID: $draggedIngredientID
+            )
+        )
+    }
+
+    private func moveIngredient(from sourceIndex: Int, to destinationIndex: Int) {
+        guard sourceIndex != destinationIndex,
+              sourceIndex >= 0, sourceIndex < draftIngredients.count,
+              destinationIndex >= 0, destinationIndex < draftIngredients.count else {
+            return
+        }
+        inlineEditingIndex = nil
+        let activeID = (activeIndex >= 0 && activeIndex < draftIngredients.count)
+            ? draftIngredients[activeIndex].id
+            : nil
+        withAnimation(.easeInOut(duration: 0.16)) {
+            Self.reorderItems(&draftIngredients, from: sourceIndex, to: destinationIndex)
+            if let activeID, let updatedActive = draftIngredients.firstIndex(where: { $0.id == activeID }) {
+                activeIndex = updatedActive
+            }
+        }
+    }
+
+    /// Reorders `items` in-place by moving the element at `sourceIndex` to `destinationIndex`.
+    static func reorderItems<T>(_ items: inout [T], from sourceIndex: Int, to destinationIndex: Int) {
+        guard sourceIndex != destinationIndex,
+              sourceIndex >= 0, sourceIndex < items.count,
+              destinationIndex >= 0, destinationIndex < items.count else {
+            return
+        }
+        let moved = items.remove(at: sourceIndex)
+        items.insert(moved, at: destinationIndex)
+    }
+
+    private func mergeIngredientWithPrevious(at index: Int) {
+        guard index > 0 && index < draftIngredients.count else { return }
+        inlineEditingIndex = nil
+        withAnimation(.easeInOut(duration: 0.16)) {
+            Self.mergeIngredientRow(&draftIngredients, at: index)
+            if activeIndex == index {
+                activeIndex = index - 1
+            } else if activeIndex > index {
+                activeIndex -= 1
+            }
+        }
+    }
+
+    /// Concatenates the ingredient at `index` onto the preceding ingredient (`index - 1`) and removes `index`.
+    static func mergeIngredientRow(_ items: inout [EditableIngredient], at index: Int) {
+        guard index > 0 && index < items.count else { return }
+        let prev = items[index - 1].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let curr = items[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined: String
+        if prev.isEmpty {
+            combined = curr
+        } else if curr.isEmpty {
+            combined = prev
+        } else if prev.hasSuffix("-") {
+            combined = "\(prev)\(curr)"
+        } else {
+            combined = "\(prev) \(curr)"
+        }
+        let formatted = FractionFormatter.format(combined)
+        items[index - 1].text = formatted
+        items[index - 1].hasOCRSuspicion = detectSuspiciousIngredientLine(formatted)
+        items.remove(at: index)
     }
 
     private func commitInlineEdit(at index: Int, markVerified: Bool) {
@@ -1131,6 +1542,10 @@ struct IngredientVerificationWizardView: View {
                         }
                     }
                     .padding(14)
+                }
+                .onDrop(of: [UTType.text], isTargeted: nil) { _ in
+                    draggedStepID = nil
+                    return false
                 }
                 .onChange(of: activeStepIndex) { _, newIdx in
                     if newIdx >= 0 && newIdx < draftInstructions.count {
@@ -1259,12 +1674,23 @@ struct IngredientVerificationWizardView: View {
             FilterField(
                 placeholder: "Full cooking instruction for Step \(activeStepIndex + 1)…",
                 text: stepTextBinding(for: activeStepIndex),
+                font: .systemFont(ofSize: 14, weight: .regular),
+                wraps: true,
                 onSubmit: {
                     inlineEditingStepIndex = nil
                     confirmAndAdvanceStep()
                 }
             )
-            .font(.system(size: 14))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.secondary.opacity(0.28), lineWidth: 1)
+            )
 
             // Quick symbols & fraction helper bar for cooking steps
             HStack(spacing: 6) {
@@ -1306,8 +1732,16 @@ struct IngredientVerificationWizardView: View {
     private func instructionRow(index: Int, step: EditableInstruction) -> some View {
         let isCurrent = index == activeStepIndex
         let isInlineEditing = inlineEditingStepIndex == index
+        let isBeingDragged = draggedStepID == step.id
 
         return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .frame(width: 14)
+                .padding(.top, 5)
+                .help("Drag to reorder cooking step")
+
             Button {
                 draftInstructions[index].text = FractionFormatter.format(draftInstructions[index].text)
                 draftInstructions[index].title = FractionFormatter.format(draftInstructions[index].title)
@@ -1347,7 +1781,8 @@ struct IngredientVerificationWizardView: View {
                     FilterField(
                         placeholder: "Edit step instructions…",
                         text: stepTextBinding(for: index),
-                        font: .systemFont(ofSize: 13, weight: .regular),
+                        font: .systemFont(ofSize: 13.5, weight: .regular),
+                        wraps: true,
                         autoFocus: true,
                         focusTrigger: inlineStepFocusTrigger,
                         onSubmit: {
@@ -1367,7 +1802,7 @@ struct IngredientVerificationWizardView: View {
                         }
                     )
                     .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 4)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 1.5))
                 }
@@ -1394,6 +1829,53 @@ struct IngredientVerificationWizardView: View {
                     .padding(.vertical, 2)
                     .background(Color.orange.opacity(0.18), in: Capsule())
                     .foregroundStyle(.orange)
+            }
+
+            if draftInstructions.count > 1 {
+                HStack(spacing: 2) {
+                    if index > 0 {
+                        Button {
+                            mergeInstructionStepWithPrevious(at: index)
+                        } label: {
+                            Image(systemName: "arrow.turn.left.up")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .help("Merge (concatenate) this line into the cooking step above")
+                    }
+
+                    Button {
+                        moveInstructionStep(from: index, to: index - 1)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .disabled(index <= 0)
+                    .opacity(index <= 0 ? 0.3 : 0.85)
+                    .help("Move cooking step up")
+
+                    Button {
+                        moveInstructionStep(from: index, to: index + 1)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .disabled(index + 1 >= draftInstructions.count)
+                    .opacity(index + 1 >= draftInstructions.count ? 0.3 : 0.85)
+                    .help("Move cooking step down")
+                }
+                .padding(.top, 2)
             }
 
             Button {
@@ -1424,6 +1906,7 @@ struct IngredientVerificationWizardView: View {
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(isCurrent ? Color.orange : (step.hasOCRSuspicion && !step.isConfirmed ? Color.orange.opacity(0.45) : Color.clear), lineWidth: isCurrent ? 1.5 : 1)
         )
+        .opacity(isBeingDragged ? 0.55 : 1.0)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             activeStepIndex = index
@@ -1436,6 +1919,82 @@ struct IngredientVerificationWizardView: View {
             }
             activeStepIndex = index
         }
+        .onDrag {
+            inlineEditingStepIndex = nil
+            draggedStepID = step.id
+            return NSItemProvider(object: step.id.uuidString as NSString)
+        }
+        .onDrop(
+            of: [UTType.text],
+            delegate: InstructionReorderDropDelegate(
+                targetItem: step,
+                items: $draftInstructions,
+                activeIndex: $activeStepIndex,
+                inlineEditingIndex: $inlineEditingStepIndex,
+                draggedID: $draggedStepID
+            )
+        )
+    }
+
+    private func moveInstructionStep(from sourceIndex: Int, to destinationIndex: Int) {
+        guard sourceIndex != destinationIndex,
+              sourceIndex >= 0, sourceIndex < draftInstructions.count,
+              destinationIndex >= 0, destinationIndex < draftInstructions.count else {
+            return
+        }
+        inlineEditingStepIndex = nil
+        let activeID = (activeStepIndex >= 0 && activeStepIndex < draftInstructions.count)
+            ? draftInstructions[activeStepIndex].id
+            : nil
+        withAnimation(.easeInOut(duration: 0.16)) {
+            Self.reorderItems(&draftInstructions, from: sourceIndex, to: destinationIndex)
+            if let activeID, let updatedActive = draftInstructions.firstIndex(where: { $0.id == activeID }) {
+                activeStepIndex = updatedActive
+            }
+        }
+    }
+
+    private func mergeInstructionStepWithPrevious(at index: Int) {
+        guard index > 0 && index < draftInstructions.count else { return }
+        inlineEditingStepIndex = nil
+        withAnimation(.easeInOut(duration: 0.16)) {
+            Self.mergeInstructionRow(&draftInstructions, at: index)
+            if activeStepIndex == index {
+                activeStepIndex = index - 1
+            } else if activeStepIndex > index {
+                activeStepIndex -= 1
+            }
+        }
+    }
+
+    /// Concatenates the instruction step at `index` onto the preceding step (`index - 1`) and removes `index`.
+    static func mergeInstructionRow(_ items: inout [EditableInstruction], at index: Int) {
+        guard index > 0 && index < items.count else { return }
+        let prev = items[index - 1].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currTitle = items[index].title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currBody = items[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let curr: String
+        if !currTitle.isEmpty && !currBody.isEmpty {
+            curr = "\(currTitle): \(currBody)"
+        } else if !currTitle.isEmpty {
+            curr = currTitle
+        } else {
+            curr = currBody
+        }
+        let combined: String
+        if prev.isEmpty {
+            combined = curr
+        } else if curr.isEmpty {
+            combined = prev
+        } else if prev.hasSuffix("-") {
+            combined = "\(prev)\(curr)"
+        } else {
+            combined = "\(prev) \(curr)"
+        }
+        let formatted = FractionFormatter.format(combined)
+        items[index - 1].text = formatted
+        items[index - 1].hasOCRSuspicion = detectSuspiciousInstructionLine(formatted)
+        items.remove(at: index)
     }
 
     private func commitInlineStepEdit(at index: Int, markVerified: Bool) {
@@ -1765,7 +2324,10 @@ struct IngredientVerificationWizardView: View {
     }
 
     private func addNewIngredient() {
-        let newIng = EditableIngredient(text: "", section: nil, isConfirmed: false, hasOCRSuspicion: false)
+        let inheritedSection: String? = (activeIndex >= 0 && activeIndex < draftIngredients.count)
+            ? draftIngredients[activeIndex].section
+            : draftIngredients.last?.section
+        let newIng = EditableIngredient(text: "", section: inheritedSection, isConfirmed: false, hasOCRSuspicion: false)
         draftIngredients.append(newIng)
         activeIndex = draftIngredients.count - 1
         inlineEditingIndex = activeIndex
@@ -1787,7 +2349,8 @@ struct IngredientVerificationWizardView: View {
         let cleanIngredients: [RecipeIngredient] = draftIngredients.compactMap { row in
             let formatted = FractionFormatter.format(row.text).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !formatted.isEmpty else { return nil }
-            return RecipeIngredient(text: formatted, section: row.section)
+            let trimmedSec = row.section?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return RecipeIngredient(text: formatted, section: (trimmedSec?.isEmpty == false) ? trimmedSec : nil)
         }
         let cleanInstructions: [RecipeInstruction] = draftInstructions.enumerated().compactMap { idx, row in
             let formattedText = FractionFormatter.format(row.text).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1860,5 +2423,79 @@ struct IngredientVerificationWizardView: View {
             return true
         }
         return false
+    }
+}
+
+// MARK: - Drag-to-Reorder Drop Delegates
+
+private struct IngredientReorderDropDelegate: DropDelegate {
+    let targetItem: IngredientVerificationWizardView.EditableIngredient
+    @Binding var items: [IngredientVerificationWizardView.EditableIngredient]
+    @Binding var activeIndex: Int
+    @Binding var inlineEditingIndex: Int?
+    @Binding var draggedID: UUID?
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard let draggedID, draggedID != targetItem.id else { return }
+        guard let fromIndex = items.firstIndex(where: { $0.id == draggedID }),
+              let toIndex = items.firstIndex(where: { $0.id == targetItem.id }),
+              fromIndex != toIndex else {
+            return
+        }
+        let activeID = (activeIndex >= 0 && activeIndex < items.count)
+            ? items[activeIndex].id
+            : nil
+        inlineEditingIndex = nil
+        withAnimation(.easeInOut(duration: 0.14)) {
+            IngredientVerificationWizardView.reorderItems(&items, from: fromIndex, to: toIndex)
+            if let activeID, let newActive = items.firstIndex(where: { $0.id == activeID }) {
+                activeIndex = newActive
+            }
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggedID = nil
+        return true
+    }
+}
+
+private struct InstructionReorderDropDelegate: DropDelegate {
+    let targetItem: IngredientVerificationWizardView.EditableInstruction
+    @Binding var items: [IngredientVerificationWizardView.EditableInstruction]
+    @Binding var activeIndex: Int
+    @Binding var inlineEditingIndex: Int?
+    @Binding var draggedID: UUID?
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard let draggedID, draggedID != targetItem.id else { return }
+        guard let fromIndex = items.firstIndex(where: { $0.id == draggedID }),
+              let toIndex = items.firstIndex(where: { $0.id == targetItem.id }),
+              fromIndex != toIndex else {
+            return
+        }
+        let activeID = (activeIndex >= 0 && activeIndex < items.count)
+            ? items[activeIndex].id
+            : nil
+        inlineEditingIndex = nil
+        withAnimation(.easeInOut(duration: 0.14)) {
+            IngredientVerificationWizardView.reorderItems(&items, from: fromIndex, to: toIndex)
+            if let activeID, let newActive = items.firstIndex(where: { $0.id == activeID }) {
+                activeIndex = newActive
+            }
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggedID = nil
+        return true
     }
 }

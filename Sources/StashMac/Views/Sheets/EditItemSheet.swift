@@ -12,6 +12,7 @@ struct EditItemSheet: View {
     @State private var url: String
     @State private var note: String
     @State private var extractedText: String
+    @State private var pendingNatureJSON: String? = nil
     @State private var newTag = ""
     @State private var tagsToAdd: [String] = []
     @State private var tagsToRemove: [String] = []
@@ -567,6 +568,9 @@ struct EditItemSheet: View {
                        !t.isEmpty {
                         extractedText = t
                     }
+                    if let nat = result.natureJSON, !nat.isEmpty {
+                        pendingNatureJSON = nat
+                    }
                 }
             } else if let lastError {
                 if let failoverErr = lastError as? GeminiFailoverApprovalRequiredError {
@@ -656,7 +660,8 @@ struct EditItemSheet: View {
                     removeTags: tagsToRemove,
                     collection: c,
                     location: newLocation,
-                    clearLocation: shouldClearLocation
+                    clearLocation: shouldClearLocation,
+                    metadataJSON: pendingNatureJSON.map { "{\"nature\":\($0)}" }
                 )
                 
                 // Cover changed during the dialog? Promote on save. The

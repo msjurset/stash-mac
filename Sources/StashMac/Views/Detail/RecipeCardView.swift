@@ -192,6 +192,14 @@ struct RecipeCardView: View {
                         .help("Open step-by-step Cooking Assistant (advance steps with Spacebar)")
                     }
 
+                    PhoneHandoffButton(
+                        payload: .from(item: item),
+                        label: "Send to Tablet",
+                        controlSize: .regular,
+                        preferredTargetKind: "tablet",
+                        iconName: "ipad.landscape"
+                    )
+
                     Menu {
                         Button {
                             if RecipePDFGenerator.copyPDFToClipboard(for: recipe, item: item) {

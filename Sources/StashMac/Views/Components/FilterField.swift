@@ -49,6 +49,22 @@ extension NSTextView {
         self.textContainer?.widthTracksTextView = false
         self.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
     }
+
+    /// Configures a field editor for word-wrapped multiline auto-growing `NoAutoFillTextField` instances.
+    func configureWrappingMode(enabled: Bool, fieldWidth: CGFloat) {
+        if enabled {
+            self.isHorizontallyResizable = false
+            self.isVerticallyResizable = true
+            self.textContainer?.widthTracksTextView = true
+            let w = max(40, fieldWidth)
+            self.textContainer?.containerSize = NSSize(width: w, height: CGFloat.greatestFiniteMagnitude)
+        } else {
+            self.isHorizontallyResizable = true
+            self.isVerticallyResizable = false
+            self.textContainer?.widthTracksTextView = false
+            self.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        }
+    }
 }
 
 /// Drop-in replacement for SwiftUI's `TextField` on macOS that suppresses
@@ -65,6 +81,8 @@ struct FilterField: NSViewRepresentable {
     var isBordered: Bool = false
     var backgroundColor: NSColor = .clear
     var alignment: NSTextAlignment = .left
+    /// When `true`, wraps long text onto multiple lines and automatically grows the field's vertical height to fit.
+    var wraps: Bool = false
     /// Makes the field the window's first responder after it appears.
     var autoFocus: Bool = false
     /// Bumping this integer requests that the field become first responder.
@@ -88,11 +106,17 @@ struct FilterField: NSViewRepresentable {
         field.drawsBackground = backgroundColor != .clear
         field.alignment = alignment
         field.focusRingType = .none
-        field.usesSingleLineMode = true
-        field.lineBreakMode = .byTruncatingTail
-        field.cell?.lineBreakMode = .byTruncatingTail
-        field.cell?.wraps = false
-        field.cell?.isScrollable = true
+        field.wrapsText = wraps
+        field.usesSingleLineMode = !wraps
+        field.lineBreakMode = wraps ? .byWordWrapping : .byTruncatingTail
+        field.cell?.lineBreakMode = wraps ? .byWordWrapping : .byTruncatingTail
+        field.cell?.wraps = wraps
+        field.cell?.isScrollable = !wraps
+        if wraps {
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            field.setContentHuggingPriority(.required, for: .vertical)
+            field.setContentCompressionResistancePriority(.required, for: .vertical)
+        }
         field.delegate = context.coordinator
         field.stringValue = text
         context.coordinator.lastFocusTrigger = focusTrigger
@@ -207,6 +231,29 @@ struct FilterField: NSViewRepresentable {
         if nsView.font != font {
             nsView.font = font
         }
+        if nsView.wrapsText != wraps {
+            nsView.wrapsText = wraps
+            nsView.usesSingleLineMode = !wraps
+            nsView.lineBreakMode = wraps ? .byWordWrapping : .byTruncatingTail
+            nsView.cell?.lineBreakMode = wraps ? .byWordWrapping : .byTruncatingTail
+            nsView.cell?.wraps = wraps
+            nsView.cell?.isScrollable = !wraps
+        }
+        if wraps {
+            (nsView.currentEditor() as? NSTextView)?.configureWrappingMode(enabled: true, fieldWidth: nsView.bounds.width)
+            nsView.invalidateIntrinsicContentSize()
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NoAutoFillTextField, context: Context) -> CGSize? {
+        guard wraps else { return nil }
+        guard let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 20 else {
+            return nil
+        }
+        let currentString = (nsView.currentEditor() as? NSTextView)?.string ?? text
+        let displayString = currentString.isEmpty ? (placeholder.isEmpty ? "Ag" : placeholder) : currentString
+        let height = nsView.measuredWrappedHeight(for: displayString, width: proposedWidth)
+        return CGSize(width: proposedWidth, height: height)
     }
 
     func makeCoordinator() -> Coordinator {
@@ -263,6 +310,9 @@ struct FilterField: NSViewRepresentable {
             guard let field = obj.object as? NSTextField else { return }
             let newValue = (field.currentEditor() as? NSTextView)?.string ?? field.stringValue
             parent.text = newValue
+            if parent.wraps {
+                field.invalidateIntrinsicContentSize()
+            }
             if let editor = field.currentEditor() as? NSTextView {
                 parent.onSelectionChanged?(editor.selectedRange().location)
             }
@@ -344,6 +394,9 @@ final class NoAutoFillTextField: NSTextField {
     /// and the regex-guide trigger.
     var onFocusReceived: (() -> Void)?
 
+    /// When `true`, the field wraps text across multiple lines and auto-grows vertically.
+    var wrapsText: Bool = false
+
     /// Force the cell to be our subclass so the cell-level
     /// `setUpFieldEditorAttributes` override gets installed. Without this
     /// override AppKit hands the field its default `NSTextFieldCell` and
@@ -352,6 +405,36 @@ final class NoAutoFillTextField: NSTextField {
     override class var cellClass: AnyClass? {
         get { NoAutoFillTextFieldCell.self }
         set {}
+    }
+
+    override var intrinsicContentSize: NSSize {
+        guard wrapsText else { return super.intrinsicContentSize }
+        let width = bounds.width > 20 ? bounds.width : 320
+        let currentString = (currentEditor() as? NSTextView)?.string ?? stringValue
+        let displayString = currentString.isEmpty ? (placeholderString ?? "Ag") : currentString
+        let height = measuredWrappedHeight(for: displayString, width: width)
+        return NSSize(width: NSView.noIntrinsicMetric, height: height)
+    }
+
+    override func layout() {
+        super.layout()
+        if wrapsText {
+            (currentEditor() as? NSTextView)?.configureWrappingMode(enabled: true, fieldWidth: bounds.width)
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    func measuredWrappedHeight(for content: String, width: CGFloat) -> CGFloat {
+        let effectiveFont = self.font ?? NSFont.preferredFont(forTextStyle: .body)
+        let singleLineHeight = ceil(effectiveFont.ascender - effectiveFont.descender + effectiveFont.leading) + 4
+        let usableWidth = max(30, width - 6)
+        let sample = content.hasSuffix("\n") ? content + "Ag" : (content.isEmpty ? "Ag" : content)
+        let rect = (sample as NSString).boundingRect(
+            with: NSSize(width: usableWidth, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: effectiveFont]
+        )
+        return max(singleLineHeight, ceil(rect.height) + 4)
     }
 
     override func viewDidMoveToWindow() {
@@ -373,7 +456,10 @@ final class NoAutoFillTextField: NSTextField {
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok {
-            (currentEditor() as? NSTextView)?.disableAutoFeatures()
+            if let editor = currentEditor() as? NSTextView {
+                editor.disableAutoFeatures()
+                editor.configureWrappingMode(enabled: wrapsText, fieldWidth: bounds.width)
+            }
             onFocusReceived?()
             reapPredictivePanels()
             for delay in [0.05, 0.15, 0.35, 0.7] {
@@ -387,7 +473,10 @@ final class NoAutoFillTextField: NSTextField {
 
     override func textDidBeginEditing(_ notification: Notification) {
         super.textDidBeginEditing(notification)
-        (notification.object as? NSTextView)?.disableAutoFeatures()
+        if let editor = notification.object as? NSTextView {
+            editor.disableAutoFeatures()
+            editor.configureWrappingMode(enabled: wrapsText, fieldWidth: bounds.width)
+        }
         reapPredictivePanels()
         for delay in [0.05, 0.15, 0.35, 0.7] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
@@ -398,7 +487,10 @@ final class NoAutoFillTextField: NSTextField {
 
     override func textShouldBeginEditing(_ textObject: NSText) -> Bool {
         let ok = super.textShouldBeginEditing(textObject)
-        (textObject as? NSTextView)?.disableAutoFeatures()
+        if let editor = textObject as? NSTextView {
+            editor.disableAutoFeatures()
+            editor.configureWrappingMode(enabled: wrapsText, fieldWidth: bounds.width)
+        }
         reapPredictivePanels()
         for delay in [0.05, 0.15, 0.35, 0.7] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
@@ -423,7 +515,10 @@ final class NoAutoFillTextFieldCell: NSTextFieldCell {
         log.debug("[PHANTOM] NoAutoFillTextFieldCell.setUpFieldEditorAttributes for window: \"\(windowTitle)\"")
         
         let configured = super.setUpFieldEditorAttributes(textObj)
-        (configured as? NSTextView)?.disableAutoFeatures()
+        if let editor = configured as? NSTextView {
+            editor.disableAutoFeatures()
+            editor.configureWrappingMode(enabled: self.wraps, fieldWidth: editor.bounds.width)
+        }
         return configured
     }
 }

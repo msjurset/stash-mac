@@ -741,6 +741,344 @@ import Testing
     #expect(extracted?.instructions[1].text == "Adjust the heat to medium-low and simmer for 30 minutes.")
 }
 
+@Test func testVerificationWizardReorderItems() {
+    var items = ["first", "second", "third", "fourth"]
+    IngredientVerificationWizardView.reorderItems(&items, from: 0, to: 2)
+    #expect(items == ["second", "third", "first", "fourth"])
+
+    IngredientVerificationWizardView.reorderItems(&items, from: 3, to: 1)
+    #expect(items == ["second", "fourth", "third", "first"])
+
+    // Out-of-bounds or no-op moves leave the array unchanged
+    IngredientVerificationWizardView.reorderItems(&items, from: 1, to: 1)
+    #expect(items == ["second", "fourth", "third", "first"])
+    IngredientVerificationWizardView.reorderItems(&items, from: -1, to: 2)
+    #expect(items == ["second", "fourth", "third", "first"])
+}
+
+@Test func testVerificationWizardMergeRows() {
+    var ings = [
+        IngredientVerificationWizardView.EditableIngredient(text: "3 cups whole-wheat bread flour plus", section: nil, isConfirmed: false, hasOCRSuspicion: false),
+        IngredientVerificationWizardView.EditableIngredient(text: "extra for dusting and sprinkling", section: nil, isConfirmed: false, hasOCRSuspicion: true),
+        IngredientVerificationWizardView.EditableIngredient(text: "(optional)", section: nil, isConfirmed: false, hasOCRSuspicion: true),
+        IngredientVerificationWizardView.EditableIngredient(text: "1/4 cup butter, diced", section: nil, isConfirmed: false, hasOCRSuspicion: true)
+    ]
+    IngredientVerificationWizardView.mergeIngredientRow(&ings, at: 1)
+    #expect(ings.count == 3)
+    #expect(ings[0].text == "3 cups whole-wheat bread flour plus extra for dusting and sprinkling")
+
+    IngredientVerificationWizardView.mergeIngredientRow(&ings, at: 1)
+    #expect(ings.count == 2)
+    #expect(ings[0].text == "3 cups whole-wheat bread flour plus extra for dusting and sprinkling (optional)")
+    #expect(!ings[0].hasOCRSuspicion)
+
+    var steps = [
+        IngredientVerificationWizardView.EditableInstruction(title: "", text: "Put the flour in a mixing bowl or a food", section: nil, isConfirmed: false, hasOCRSuspicion: false),
+        IngredientVerificationWizardView.EditableInstruction(title: "", text: "processor. Add 1/2 cup butter.", section: nil, isConfirmed: false, hasOCRSuspicion: true)
+    ]
+    IngredientVerificationWizardView.mergeInstructionRow(&steps, at: 1)
+    #expect(steps.count == 1)
+    #expect(steps[0].text == "Put the flour in a mixing bowl or a food processor. Add ½ cup butter.")
+    #expect(!steps[0].hasOCRSuspicion)
+}
+
+@Test func testExtractFromPlaintextJoinsMultilineCookbookIngredientsAndSteps() {
+    let sconesOCR = """
+    WHOLE-WHEAT MOLASSES SCONES
+    Serve these scones warm or cold, split, and topped with crème fraîche
+    or thick cream and "Dumbledor" Blueberry and Honey Jelly (page 117)
+    or Spiced Plum Jelly (page 120). They are best eaten on the day they
+    are made.
+    MAKES FOURTEEN
+    PREP AND COOK 30 MINUTES
+    INGREDIENTS
+    3 cups whole-wheat bread flour plus
+    extra for dusting and sprinkling
+    (optional)
+    ¼ cup butter, diced
+    About ¼ cup light brown sugar
+    3 teaspoons baking powder
+    ½ cup plain yogurt
+    2 tablespoons blackstrap molasses
+    1 egg, beaten
+    1 Put the flour in a mixing bowl or a food
+    processor. Add the butter and rub in with
+    your fingertips or process until the mixture
+    resembles fine bread crumbs. Stir in the sugar
+    and baking powder.
+    2 Stir the baking soda into the yogurt, then
+    add to the flour mixture with the blackstrap
+    molasses. Gradually mix in enough of the
+    beaten egg to form a soft but not sticky
+    dough.
+    3 Knead lightly, then roll out on a lightly
+    floured surface until ¾-inch thick. Working
+    quickly, cut out 2-inch circles using a plain
+    cookie cutter. Transfer to a greased baking
+    sheet. Re-knead the trimmings and continue
+    rolling and stamping out until all the mixture
+    has been used.
+    4 Add to the baking sheet and sprinkle the
+    tops with a little extra flour or leave plain,
+    if desired. Bake in a preheated oven, 425°F,
+    for 6 to 8 minutes until well risen and
+    browned.
+    """
+
+    let extracted = RecipeExtractor.extractFromPlaintext(sconesOCR, fallbackTitle: "WHOLE-WHEAT MOLASSES SCONES")
+    #expect(extracted != nil)
+    guard let extracted else { return }
+
+    #expect(extracted.ingredients.count == 7)
+    #expect(extracted.ingredients[0].text == "3 cups whole-wheat bread flour plus extra for dusting and sprinkling (optional)")
+    #expect(extracted.ingredients[1].text == "¼ cup butter, diced")
+    #expect(extracted.ingredients[2].text == "About ¼ cup light brown sugar")
+    #expect(extracted.ingredients[3].text == "3 teaspoons baking powder")
+    #expect(extracted.ingredients[4].text == "½ cup plain yogurt")
+    #expect(extracted.ingredients[5].text == "2 tablespoons blackstrap molasses")
+    #expect(extracted.ingredients[6].text == "1 egg, beaten")
+
+    #expect(extracted.instructions.count == 4)
+    #expect(extracted.instructions[0].stepNumber == 1)
+    #expect(extracted.instructions[0].text == "Put the flour in a mixing bowl or a food processor. Add the butter and rub in with your fingertips or process until the mixture resembles fine bread crumbs. Stir in the sugar and baking powder.")
+    #expect(extracted.instructions[1].stepNumber == 2)
+    #expect(extracted.instructions[1].text == "Stir the baking soda into the yogurt, then add to the flour mixture with the blackstrap molasses. Gradually mix in enough of the beaten egg to form a soft but not sticky dough.")
+    #expect(extracted.instructions[2].stepNumber == 3)
+    #expect(extracted.instructions[2].text.hasPrefix("Knead lightly, then roll out on a lightly floured surface"))
+    #expect(extracted.instructions[2].text.hasSuffix("until all the mixture has been used."))
+    #expect(extracted.instructions[3].stepNumber == 4)
+    #expect(extracted.instructions[3].text.hasPrefix("Add to the baking sheet and sprinkle"))
+    #expect(extracted.instructions[3].text.hasSuffix("until well risen and browned."))
+}
+
+@Test func testJSONLDBackfillsWPRMIngredientSections() {
+    let html = """
+    <html>
+    <head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Recipe",
+        "name": "Pork Medallions with Mushroom Gravy",
+        "recipeIngredient": [
+          "1 pork tenderloin (1 to 1 1/2 pounds)",
+          "3 tablespoons flour",
+          "1 teaspoon salt",
+          "1/2 tsp EACH garlic powder, onion powder, pepper, paprika",
+          "12 ounces baby bella mushrooms",
+          "1 shallot, minced",
+          "2 1/2 cups reduced sodium beef broth"
+        ],
+        "recipeInstructions": [
+          {"@type": "HowToStep", "text": "Season and sear the pork medallions."},
+          {"@type": "HowToStep", "text": "Make the mushroom gravy in the same skillet."}
+        ]
+      }
+      </script>
+    </head>
+    <body>
+      <div class="wprm-recipe-ingredients-container">
+        <div class="wprm-recipe-ingredient-group">
+          <h4 class="wprm-recipe-group-name wprm-recipe-ingredient-group-name">PORK</h4>
+          <ul class="wprm-recipe-ingredients">
+            <li class="wprm-recipe-ingredient"><div class="wprm-checkbox"></div><span class="wprm-recipe-ingredient-amount">1</span> <span class="wprm-recipe-ingredient-name">pork tenderloin (1 to 1½ pounds)</span></li>
+            <li class="wprm-recipe-ingredient"><span>3 tablespoons</span> flour</li>
+            <li class="wprm-recipe-ingredient">1 teaspoon <a href="#">salt</a></li>
+            <li class="wprm-recipe-ingredient">1/2 tsp EACH garlic powder, onion powder, pepper, paprika</li>
+          </ul>
+        </div>
+        <div class="wprm-recipe-ingredient-group">
+          <h4 class="wprm-recipe-group-name wprm-recipe-ingredient-group-name">MUSHROOM GRAVY</h4>
+          <ul class="wprm-recipe-ingredients">
+            <li class="wprm-recipe-ingredient">12 ounces baby bella mushrooms</li>
+            <li class="wprm-recipe-ingredient">1 shallot, minced</li>
+            <li class="wprm-recipe-ingredient">2 ½ cups reduced sodium beef broth</li>
+          </ul>
+        </div>
+      </div>
+      <div class="wprm-recipe-instructions-container">
+        <div class="wprm-recipe-instruction-group">
+          <h4 class="wprm-recipe-group-name">COOKING</h4>
+          <ul><li>Sear pork.</li></ul>
+        </div>
+      </div>
+    </body>
+    </html>
+    """
+
+    let recipe = RecipeExtractor.extract(html: html, sourceURL: "https://carlsbadcravings.com/pork-medallions")
+    #expect(recipe != nil)
+    guard let recipe else { return }
+
+    #expect(recipe.ingredients.count == 7)
+    #expect(recipe.ingredients[0].section == "PORK")
+    #expect(recipe.ingredients[1].section == "PORK")
+    #expect(recipe.ingredients[2].section == "PORK")
+    #expect(recipe.ingredients[3].section == "PORK")
+    #expect(recipe.ingredients[4].section == "MUSHROOM GRAVY")
+    #expect(recipe.ingredients[5].section == "MUSHROOM GRAVY")
+    #expect(recipe.ingredients[6].section == "MUSHROOM GRAVY")
+}
+
+@Test func testJSONLDBackfillsTastyRecipesIngredientSections() {
+    let html = """
+    <html>
+    <head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Recipe",
+        "name": "Thai Peanut Noodles",
+        "recipeIngredient": [
+          "8 oz rice noodles",
+          "2 cups shredded cabbage",
+          "1/2 cup creamy peanut butter",
+          "2 tbsp soy sauce"
+        ],
+        "recipeInstructions": ["Boil noodles and toss with sauce."]
+      }
+      </script>
+    </head>
+    <body>
+      <div class="tasty-recipes-ingredients">
+        <h3>Ingredients</h3>
+        <div class="tasty-recipes-ingredients-body">
+          <h4>For the Noodles:</h4>
+          <ul>
+            <li>8 oz rice noodles</li>
+            <li>2 cups shredded cabbage</li>
+          </ul>
+          <p><strong>Peanut Sauce</strong></p>
+          <ul>
+            <li>1/2 cup creamy peanut butter</li>
+            <li>2 tbsp soy sauce</li>
+          </ul>
+        </div>
+      </div>
+    </body>
+    </html>
+    """
+
+    let recipe = RecipeExtractor.extract(html: html)
+    #expect(recipe != nil)
+    guard let recipe else { return }
+
+    #expect(recipe.ingredients.count == 4)
+    #expect(recipe.ingredients[0].section == "For the Noodles")
+    #expect(recipe.ingredients[1].section == "For the Noodles")
+    #expect(recipe.ingredients[2].section == "Peanut Sauce")
+    #expect(recipe.ingredients[3].section == "Peanut Sauce")
+}
+
+@Test func testJSONLDBackfillsMediavineCreateAndHandlesCountMismatch() {
+    let html = """
+    <html>
+    <head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Recipe",
+        "name": "Garlic Herb Chicken",
+        "recipeIngredient": [
+          "2 lbs chicken thighs",
+          "1 tsp kosher salt",
+          "2 tbsp olive oil",
+          "1 cup chicken broth",
+          "1/2 cup heavy cream"
+        ],
+        "recipeInstructions": ["Sear chicken, then simmer in cream sauce."]
+      }
+      </script>
+    </head>
+    <body>
+      <div class="mv-create-ingredients">
+        <h3>Ingredients</h3>
+        <h4>Chicken</h4>
+        <ul>
+          <li>2 lbs chicken thighs</li>
+          <li>1 tsp kosher salt</li>
+        </ul>
+        <h4>Cream Sauce</h4>
+        <ul>
+          <li>1 cup chicken broth</li>
+          <li>1/2 cup heavy cream</li>
+        </ul>
+      </div>
+    </body>
+    </html>
+    """
+
+    let recipe = RecipeExtractor.extract(html: html)
+    #expect(recipe != nil)
+    guard let recipe else { return }
+
+    #expect(recipe.ingredients.count == 5)
+    #expect(recipe.ingredients[0].section == "Chicken")
+    #expect(recipe.ingredients[1].section == "Chicken")
+    #expect(recipe.ingredients[2].section == nil)
+    #expect(recipe.ingredients[3].section == "Cream Sauce")
+    #expect(recipe.ingredients[4].section == "Cream Sauce")
+}
+
+@Test func testJSONLDDoesNotBackfillFromUnrelatedDOMRecipe() {
+    let html = """
+    <html>
+    <head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Recipe",
+        "name": "Chocolate Cake",
+        "recipeIngredient": [
+          "2 cups all-purpose flour",
+          "1 cup cocoa powder",
+          "2 cups granulated sugar"
+        ],
+        "recipeInstructions": ["Mix and bake."]
+      }
+      </script>
+    </head>
+    <body>
+      <div class="wprm-recipe-ingredient-group">
+        <h4 class="wprm-recipe-group-name">SALSA</h4>
+        <ul>
+          <li class="wprm-recipe-ingredient">4 roma tomatoes</li>
+          <li class="wprm-recipe-ingredient">1 jalapeno pepper</li>
+          <li class="wprm-recipe-ingredient">1/2 red onion</li>
+        </ul>
+      </div>
+    </body>
+    </html>
+    """
+
+    let recipe = RecipeExtractor.extract(html: html)
+    #expect(recipe != nil)
+    guard let recipe else { return }
+
+    #expect(recipe.ingredients.allSatisfy { $0.section == nil })
+}
+
+@Test func testVerificationWizardSectionHelpers() {
+    var rows = [
+        IngredientVerificationWizardView.EditableIngredient(text: "1 pork tenderloin", section: nil, isConfirmed: false, hasOCRSuspicion: false),
+        IngredientVerificationWizardView.EditableIngredient(text: "3 tbsp flour", section: nil, isConfirmed: false, hasOCRSuspicion: false),
+        IngredientVerificationWizardView.EditableIngredient(text: "12 oz mushrooms", section: nil, isConfirmed: false, hasOCRSuspicion: false),
+        IngredientVerificationWizardView.EditableIngredient(text: "1 shallot", section: nil, isConfirmed: false, hasOCRSuspicion: false)
+    ]
+
+    IngredientVerificationWizardView.applySectionDownward(&rows, from: 0, section: "PORK")
+    IngredientVerificationWizardView.applySectionDownward(&rows, from: 2, section: "MUSHROOM GRAVY")
+    #expect(rows.map(\.section) == ["PORK", "PORK", "MUSHROOM GRAVY", "MUSHROOM GRAVY"])
+
+    IngredientVerificationWizardView.renameContiguousSection(&rows, startingAt: 0, to: "Pork Seasoning")
+    #expect(rows.map(\.section) == ["Pork Seasoning", "Pork Seasoning", "MUSHROOM GRAVY", "MUSHROOM GRAVY"])
+
+    IngredientVerificationWizardView.clearContiguousSection(&rows, startingAt: 2)
+    #expect(rows.map(\.section) == ["Pork Seasoning", "Pork Seasoning", nil, nil])
+}
+
+
+
 
 
 

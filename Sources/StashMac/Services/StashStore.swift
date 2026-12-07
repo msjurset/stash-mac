@@ -1578,6 +1578,20 @@ final class StashStore {
                fallbackTitle: existingRecipe?.title ?? item.title,
                sourceURL: existingRecipe?.sourceURL ?? item.url
            ) {
+            // If notes had no ingredient sections yet but the item has a source URL,
+            // backfill section headers from the webpage DOM while keeping all user edits in notes.
+            if !fromNotes.ingredients.isEmpty,
+               !fromNotes.ingredients.contains(where: { !($0.section ?? "").isEmpty }),
+               let urlStr = existingRecipe?.sourceURL ?? item.url,
+               !urlStr.isEmpty,
+               let u = URL(string: urlStr),
+               let remote = try? await RecipeExtractor.extract(from: u),
+               remote.ingredients.contains(where: { !($0.section ?? "").isEmpty }) {
+                fromNotes.ingredients = RecipeExtractor.applyDOMIngredientSections(
+                    to: fromNotes.ingredients,
+                    domItems: remote.ingredients
+                )
+            }
             preserveExistingMetadata(into: &fromNotes, verifiedAt: existingVerifiedAt)
             await saveRecipe(fromNotes, for: item.id)
             flashMessage = existingVerifiedAt != nil ? "Recipe synced from verified notes ✓" : "Recipe synced from notes ✓"
@@ -1841,14 +1855,27 @@ final class StashStore {
             }
         case .sendToPhone:
             guard let item = selectedItem else {
-                self.error = "Select an item first to send to phone"
+                self.error = "Select an item first to send to a device"
                 return
             }
-            flashMessage = "Sending \"\(item.title)\" to phone…"
+            flashMessage = "Sending \"\(item.title)\"…"
             Task {
-                let res = await PhoneHandoffService.shared.send(payload: .from(item: item), push: true)
-                if res.pushSent {
-                    flashMessage = "Sent \"\(item.title)\" to phone ✓"
+                let targets = await PhoneHandoffService.shared.fetchTargets()
+                let target = PhoneHandoffService.shared.preferredTarget(for: item.isRecipe, targets: targets)
+                let autoCook = PhoneHandoffService.shared.defaultAutoCook(for: item.isRecipe)
+                let res = await PhoneHandoffService.shared.send(
+                    payload: .from(item: item),
+                    push: true,
+                    target: target,
+                    autoCook: autoCook
+                )
+                let dest = res.targetName ?? target?.name ?? "device"
+                if res.liveDelivered == true {
+                    flashMessage = "Opened \"\(item.title)\" live on \(dest) ✓"
+                } else if res.pushSent {
+                    flashMessage = "Sent \"\(item.title)\" to \(dest) ✓"
+                } else if target?.kind == "tablet" {
+                    flashMessage = "Queued \"\(item.title)\" for \(dest) ✓"
                 } else {
                     flashMessage = "Mobile reader ready for \"\(item.title)\""
                 }
@@ -3798,6 +3825,10 @@ final class StashStore {
             let t = result.transcript?.trimmingCharacters(in: .whitespacesAndNewlines)
             return (t?.isEmpty == false) ? t : nil
         }()
+        let natureMetadataJSON: String? = {
+            guard let raw = result.natureJSON, !raw.isEmpty else { return nil }
+            return "{\"nature\":\(raw)}"
+        }()
         do {
             let updated = try await cli.editItem(
                 id: itemID,
@@ -3805,7 +3836,8 @@ final class StashStore {
                 note: combinedNotes,
                 extractedText: newExtracted,
                 addTags: [],
-                removeTags: []
+                removeTags: [],
+                metadataJSON: natureMetadataJSON
             )
             if let idx = items.firstIndex(where: { $0.id == itemID }) {
                 items[idx] = updated
