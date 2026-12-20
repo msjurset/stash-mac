@@ -608,6 +608,118 @@ import Testing
     #expect(CookingWizardView.matchedIngredientIndices(stepIndex: 1, steps: jalapenoSteps, ingredients: jalapenoIngs) == Set([3, 6, 7, 8, 9, 10, 12]))
 }
 
+@Test func testStepIngredientMatchingHandlesRepeatedIngredientsAcrossSections() {
+    let ingredients = [
+        // Meatballs (0..9)
+        "1 pound ground chicken",                                     // 0
+        "1 large egg",                                                // 1
+        "1/3 cup grated Parmigiano Reggiano",                         // 2
+        "1/3 cup Italian breadcrumbs",                                // 3
+        "1/2 teaspoon garlic powder",                                 // 4
+        "1 teaspoon Italian seasoning",                               // 5
+        "1 teaspoon kosher salt",                                     // 6
+        "Freshly ground black pepper",                                // 7
+        "1/2 teaspoon red pepper flakes",                             // 8
+        "2 tablespoons extra virgin olive oil or avocado oil",        // 9
+        // FOR THE SOUP (10..19)
+        "1 tablespoon extra virgin olive oil or avocado oil",         // 10
+        "1 yellow onion, diced",                                      // 11
+        "2 large carrots, thinly sliced on the diagonal",             // 12
+        "3 garlic cloves, minced",                                    // 13
+        "1 teaspoon Italian seasoning",                               // 14
+        "3/4 teaspoon kosher salt, plus more to taste",               // 15
+        "Freshly ground black pepper",                                // 16
+        "8 cups low sodium chicken broth",                            // 17
+        "1 cup pearl couscous (or sub a short pasta such as orzo)",   // 18
+        "4 cups fresh spinach or kale, chopped"                       // 19
+    ]
+    let sections: [String?] = Array(repeating: nil, count: 10) + Array(repeating: "For the Soup", count: 10)
+    let stepTitles: [String?] = ["Make the meatballs", "Brown the meatballs", "Make the soup", "Serve"]
+    let steps = [
+        "In a large bowl, add the ground chicken, egg, parmesan, panko, garlic powder, Italian seasoning, salt, black pepper, and red pepper flakes. Mix and form into meatballs.",
+        "In a large pot over medium-high heat, warm 1 to 2 tablespoons of olive oil. Brown the meatballs in batches and transfer to a plate.",
+        "In the same pot, warm 1 tablespoon olive oil over medium heat. Once oil is hot, add in the onions and carrots and saute until softened. Next, stir in the garlic, Italian seasoning, and salt. Add the broth and pearl couscous and stir. Drop in the meatballs and simmer. Stir in the chopped spinach and cook until wilted.",
+        "Serve hot with extra parmesan."
+    ]
+
+    let step1 = CookingWizardView.matchedIngredientIndices(
+        stepIndex: 0, steps: steps, ingredients: ingredients, stepTitles: stepTitles, ingredientSections: sections
+    )
+    // Step 1 should claim ONLY the meatball copies (0..8), including parmesan->Parmigiano & panko->breadcrumbs,
+    // and NOT consume the soup's Italian seasoning (14), salt (15), or pepper (16).
+    #expect(step1.contains(2))   // Parmigiano Reggiano via "parmesan"
+    #expect(step1.contains(3))   // breadcrumbs via "panko"
+    #expect(step1.contains(5))   // Meatballs Italian seasoning
+    #expect(!step1.contains(14)) // Soup Italian seasoning stays unconsumed
+    #expect(!step1.contains(15)) // Soup salt stays unconsumed
+
+    let step2 = CookingWizardView.matchedIngredientIndices(
+        stepIndex: 1, steps: steps, ingredients: ingredients, stepTitles: stepTitles, ingredientSections: sections
+    )
+    // Step 2 should claim ONLY the meatballs olive oil (9), leaving the soup's 1 tbsp olive oil (10) unconsumed.
+    #expect(step2.contains(9))
+    #expect(!step2.contains(10))
+
+    let step3 = CookingWizardView.matchedIngredientIndices(
+        stepIndex: 2, steps: steps, ingredients: ingredients, stepTitles: stepTitles, ingredientSections: sections
+    )
+    // Step 3 must highlight ALL soup ingredients mentioned in the step, including olive oil (10) and Italian seasoning (14)!
+    #expect(step3.contains(10)) // 1 tbsp olive oil (FOR THE SOUP)
+    #expect(step3.contains(11)) // yellow onion
+    #expect(step3.contains(12)) // carrots
+    #expect(step3.contains(13)) // garlic cloves
+    #expect(step3.contains(14)) // 1 tsp Italian seasoning (FOR THE SOUP)
+    #expect(step3.contains(15)) // 3/4 tsp kosher salt (FOR THE SOUP)
+    #expect(step3.contains(17)) // chicken broth
+    #expect(step3.contains(18)) // pearl couscous
+    #expect(step3.contains(19)) // spinach
+    #expect(!step3.contains(5)) // Meatballs Italian seasoning not re-highlighted
+    #expect(!step3.contains(9)) // Meatballs olive oil not re-highlighted
+}
+
+@Test func testRecipeAggregateRatingAndPendingFollowUp() {
+    let now = Date()
+    let fmt = ISO8601DateFormatter()
+    fmt.formatOptions = [.withInternetDateTime]
+
+    let oldUnrated = RecipeCookEntry(
+        cookedAt: fmt.string(from: now.addingTimeInterval(-100 * 3600)),
+        rating: nil,
+        note: "Old unrated"
+    )
+    let ratedFour = RecipeCookEntry(
+        cookedAt: fmt.string(from: now.addingTimeInterval(-48 * 3600)),
+        rating: 4,
+        note: "Great weeknight meal"
+    )
+    let ratedFive = RecipeCookEntry(
+        cookedAt: fmt.string(from: now.addingTimeInterval(-24 * 3600)),
+        rating: 5,
+        note: "Added extra garlic"
+    )
+    let recentUnrated = RecipeCookEntry(
+        cookedAt: fmt.string(from: now.addingTimeInterval(-1800)),
+        rating: nil,
+        note: "Used avocado oil"
+    )
+
+    let recipe = RecipeData(
+        title: "Italian Wedding Soup",
+        ingredients: [],
+        instructions: [],
+        cookHistory: [oldUnrated, ratedFour, ratedFive, recentUnrated]
+    )
+
+    #expect(recipe.ratedCookEntries.count == 2)
+    #expect(recipe.averageRating == 4.5)
+    #expect(recipe.pendingUnratedRecentCookIndex(referenceDate: now) == 3)
+
+    // Once all recent cooks are rated, no pending follow-up is flagged.
+    var allRecentRated = recipe
+    allRecentRated.cookHistory[3].rating = 5
+    #expect(allRecentRated.pendingUnratedRecentCookIndex(referenceDate: now) == nil)
+}
+
 @Test func testRecipeCookHistoryDecodingAndMarkdown() throws {
     let json = """
     {
@@ -1058,6 +1170,68 @@ import Testing
     #expect(recipe.ingredients.allSatisfy { $0.section == nil })
 }
 
+@Test func testJSONLDBackfillsCustomDOMIngredientSections() {
+    let html = """
+    <html><head><script type="application/ld+json">{
+        "@context": "https://schema.org",
+        "@type": "Recipe",
+        "name": "Trout Amandine",
+        "recipeIngredient": [
+            "16 oz baby potatoes, halved",
+            "16 oz fresh green beans, trimmed",
+            "20 oz trout fillets (about 2 fillets)",
+            "1/2 cup sliced almonds (2 oz)",
+            "2 lemon, halved",
+            "4 tbsp olive oil",
+            "4 tbsp butter",
+            "Salt and black pepper to taste"
+        ],
+        "recipeInstructions": ["Roast vegetables and pan-sear trout."]
+    }</script></head><body>
+        <section>
+            <span>INGREDIENTS</span>
+            <h2>Gather as you go</h2>
+            <div class="grid">
+                <div>
+                    <h3>For the Roasted Vegetables</h3>
+                    <label><input type="checkbox"/><span>16 oz baby potatoes, halved</span></label>
+                    <label><input type="checkbox"/><span>16 oz fresh green beans, trimmed</span></label>
+                </div>
+                <div>
+                    <h3>For the Trout</h3>
+                    <label><input type="checkbox"/><span>20 oz trout fillets (about 2 fillets)</span></label>
+                </div>
+                <div>
+                    <h3>For the Amandine Sauce</h3>
+                    <label><input type="checkbox"/><span>½ cup sliced almonds (2 oz)</span></label>
+                    <label><input type="checkbox"/><span>2 lemon, halved</span></label>
+                </div>
+                <div>
+                    <h3>From Your Pantry</h3>
+                    <label><input type="checkbox"/><span>4 tbsp olive oil</span></label>
+                    <label><input type="checkbox"/><span>4 tbsp butter</span></label>
+                    <label><input type="checkbox"/><span>Salt and black pepper to taste</span></label>
+                </div>
+            </div>
+        </section>
+    </body></html>
+    """
+
+    let recipe = RecipeExtractor.extract(html: html, sourceURL: "https://example.com/trout")
+    #expect(recipe != nil)
+    guard let recipe else { return }
+    #expect(recipe.ingredients.map(\.section) == [
+        "For the Roasted Vegetables",
+        "For the Roasted Vegetables",
+        "For the Trout",
+        "For the Amandine Sauce",
+        "For the Amandine Sauce",
+        "From Your Pantry",
+        "From Your Pantry",
+        "From Your Pantry"
+    ])
+}
+
 @Test func testVerificationWizardSectionHelpers() {
     var rows = [
         IngredientVerificationWizardView.EditableIngredient(text: "1 pork tenderloin", section: nil, isConfirmed: false, hasOCRSuspicion: false),
@@ -1066,16 +1240,183 @@ import Testing
         IngredientVerificationWizardView.EditableIngredient(text: "1 shallot", section: nil, isConfirmed: false, hasOCRSuspicion: false)
     ]
 
-    IngredientVerificationWizardView.applySectionDownward(&rows, from: 0, section: "PORK")
-    IngredientVerificationWizardView.applySectionDownward(&rows, from: 2, section: "MUSHROOM GRAVY")
+    // Inserting a divider at row 0 applies to all contiguous ungrouped rows below it.
+    IngredientVerificationWizardView.insertSectionHeader(&rows, at: 0, title: "PORK")
+    #expect(rows.map(\.section) == ["PORK", "PORK", "PORK", "PORK"])
+
+    // Inserting a divider at row 2 splits the section cleanly without affecting rows above.
+    IngredientVerificationWizardView.insertSectionHeader(&rows, at: 2, title: "MUSHROOM GRAVY")
+    #expect(rows.map(\.section) == ["PORK", "PORK", "MUSHROOM GRAVY", "MUSHROOM GRAVY"])
+    #expect(IngredientVerificationWizardView.contiguousSectionCount(in: rows, startingAt: 0) == 2)
+    #expect(IngredientVerificationWizardView.contiguousSectionCount(in: rows, startingAt: 2) == 2)
+    #expect(IngredientVerificationWizardView.sectionStartIndex(in: rows, for: 3) == 2)
+
+    // Inserting a divider in the middle of PORK only affects PORK rows, leaving MUSHROOM GRAVY intact.
+    IngredientVerificationWizardView.insertSectionHeader(&rows, at: 1, title: "COATING")
+    #expect(rows.map(\.section) == ["PORK", "COATING", "MUSHROOM GRAVY", "MUSHROOM GRAVY"])
+
+    // Removing a divider merges its rows back into the section above.
+    IngredientVerificationWizardView.removeSectionHeader(&rows, at: 1)
     #expect(rows.map(\.section) == ["PORK", "PORK", "MUSHROOM GRAVY", "MUSHROOM GRAVY"])
 
+    // Renaming updates only the contiguous section.
     IngredientVerificationWizardView.renameContiguousSection(&rows, startingAt: 0, to: "Pork Seasoning")
     #expect(rows.map(\.section) == ["Pork Seasoning", "Pork Seasoning", "MUSHROOM GRAVY", "MUSHROOM GRAVY"])
 
-    IngredientVerificationWizardView.clearContiguousSection(&rows, startingAt: 2)
-    #expect(rows.map(\.section) == ["Pork Seasoning", "Pork Seasoning", nil, nil])
+    // Dragging/reordering an ingredient across a section boundary adopts the destination section.
+    IngredientVerificationWizardView.reorderIngredient(&rows, from: 0, to: 3)
+    #expect(rows.map(\.text) == ["3 tbsp flour", "12 oz mushrooms", "1 shallot", "1 pork tenderloin"])
+    #expect(rows.map(\.section) == ["Pork Seasoning", "MUSHROOM GRAVY", "MUSHROOM GRAVY", "MUSHROOM GRAVY"])
+
+    // Removing the first section header clears its rows to nil without affecting later sections.
+    IngredientVerificationWizardView.removeSectionHeader(&rows, at: 0)
+    #expect(rows.map(\.section) == [nil, "MUSHROOM GRAVY", "MUSHROOM GRAVY", "MUSHROOM GRAVY"])
 }
+
+@Test func testExtractFromPlaintextCapturesColumnarAndStackedServingsAndTimes() {
+    let columnarText = """
+    Garlic Butter Shrimp
+    SERVINGS : 4 SERVINGS
+    - - - - - - - - - - - - - - - - - - - -
+    PREP TIME        COOK TIME       TOTAL TIME
+    5 MINS           10 MINS         15 MINS
+    - - - - - - - - - - - - - - - - - - - -
+
+    Ingredients:
+    - 1 lb shrimp, peeled and deveined
+    - 3 tbsp butter
+    - 4 cloves garlic, minced
+
+    Instructions:
+    1. Melt butter in a skillet over medium-high heat.
+    2. Add garlic and shrimp and cook until pink, about 3 minutes per side.
+    """
+
+    let columnar = RecipeExtractor.extractFromPlaintext(columnarText)
+    #expect(columnar != nil)
+    #expect(columnar?.yield == "4 servings")
+    #expect(columnar?.prepTime == "5 mins")
+    #expect(columnar?.cookTime == "10 mins")
+    #expect(columnar?.totalTime == "15 mins")
+
+    let stackedText = """
+    Garlic Butter Shrimp
+    SERVINGS
+    4 SERVINGS
+    PREP TIME
+    5 MINS
+    COOK TIME
+    10 MINS
+    TOTAL TIME
+    15 MINS
+
+    Ingredients:
+    - 1 lb shrimp
+    - 3 tbsp butter
+
+    Instructions:
+    1. Cook shrimp in butter until pink.
+    """
+
+    let stacked = RecipeExtractor.extractFromPlaintext(stackedText)
+    #expect(stacked != nil)
+    #expect(stacked?.yield == "4 servings")
+    #expect(stacked?.prepTime == "5 mins")
+    #expect(stacked?.cookTime == "10 mins")
+    #expect(stacked?.totalTime == "15 mins")
+}
+
+@Test func testHTMLBackfillsMissingServingsAndTimesFromVisibleCard() {
+    let html = """
+    <html>
+    <head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Recipe",
+        "name": "Quick Garlic Shrimp",
+        "recipeIngredient": ["1 lb shrimp", "3 tbsp butter"],
+        "recipeInstructions": [{"@type": "HowToStep", "text": "Cook shrimp in butter."}]
+      }
+      </script>
+    </head>
+    <body>
+      <div class="recipe-card-header">
+        <div class="servings">SERVINGS : 4 SERVINGS</div>
+        <div class="times">
+          <div><span>PREP TIME</span><span>5 MINS</span></div>
+          <div><span>COOK TIME</span><span>10 MINS</span></div>
+          <div><span>TOTAL TIME</span><span>15 MINS</span></div>
+        </div>
+      </div>
+    </body>
+    </html>
+    """
+
+    let recipe = RecipeExtractor.extract(html: html)
+    #expect(recipe != nil)
+    #expect(recipe?.yield == "4 servings")
+    #expect(recipe?.prepTime == "5 mins")
+    #expect(recipe?.cookTime == "10 mins")
+    #expect(recipe?.totalTime == "15 mins")
+}
+
+@Test func testRecipeScalerScalesServingsIngredientsAndInstructionsSafely() {
+    #expect(RecipeScaler.parseBaseServings(from: "4 servings") == 4.0)
+    #expect(RecipeScaler.parseBaseServings(from: "4 to 6 servings") == 4.0)
+    #expect(RecipeScaler.parseBaseServings(from: "Makes 12 cookies") == 12.0)
+    #expect(RecipeScaler.scaleYield("4 servings", factor: 1.5) == "6 servings")
+    #expect(RecipeScaler.scaleYield("4 to 6 servings", factor: 2.0) == "8 to 12 servings")
+
+    // Ingredients: fractions, ranges, package sizes vs equivalent weights, unit plurality
+    #expect(RecipeScaler.scaleIngredient("½ cup flour", factor: 2.0) == "1 cup flour")
+    #expect(RecipeScaler.scaleIngredient("1 cup flour", factor: 2.0) == "2 cups flour")
+    #expect(RecipeScaler.scaleIngredient("2 cups broth", factor: 0.5) == "1 cup broth")
+    #expect(RecipeScaler.scaleIngredient("1 1/2 tbsp butter", factor: 2.0) == "3 tbsp butter")
+    #expect(RecipeScaler.scaleIngredient("1-2 tsp chili powder", factor: 2.0) == "2-4 tsp chili powder")
+    #expect(RecipeScaler.scaleIngredient("2 (15-ounce) cans black beans", factor: 2.0) == "4 (15-ounce) cans black beans")
+    #expect(RecipeScaler.scaleIngredient("1/2 lb (225 g) ground pork", factor: 2.0) == "1 lb (450 g) ground pork")
+
+    // Instructions: scale culinary measurements, preserve temps, timers, dimensions, and package sizes
+    let step = "Preheat oven to 350°F. Grease a 9x13-inch pan with 1 tablespoon butter. Whisk 1/2 cup broth, 2 tbsp soy sauce, and 1 (15-ounce) can diced tomatoes, then bake for 25 minutes until golden."
+    let scaledStep = RecipeScaler.scaleInstruction(step, factor: 2.0)
+    #expect(scaledStep.contains("350°F"))
+    #expect(scaledStep.contains("9x13-inch"))
+    #expect(scaledStep.contains("2 tablespoons butter"))
+    #expect(scaledStep.contains("1 cup broth"))
+    #expect(scaledStep.contains("4 tbsp soy sauce"))
+    #expect(scaledStep.contains("2 (15-ounce) cans diced tomatoes") || scaledStep.contains("(15-ounce) can"))
+    #expect(scaledStep.contains("25 minutes"))
+
+    // Full recipe scaling preserves prep/cook/total times
+    let recipe = RecipeData(
+        title: "Garlic Shrimp",
+        yield: "4 servings",
+        prepTime: "5 mins",
+        cookTime: "10 mins",
+        totalTime: "15 mins",
+        ingredients: [
+            RecipeIngredient(text: "1 lb shrimp"),
+            RecipeIngredient(text: "2 tablespoons butter"),
+            RecipeIngredient(text: "½ cup white wine")
+        ],
+        instructions: [
+            RecipeInstruction(stepNumber: 1, text: "Melt 2 tablespoons butter in a 10-inch skillet over medium heat."),
+            RecipeInstruction(stepNumber: 2, text: "Add shrimp and ½ cup white wine; cook for 5 minutes.")
+        ]
+    )
+    let scaled = RecipeScaler.scale(recipe: recipe, factor: 1.5)
+    #expect(scaled.yield == "6 servings")
+    #expect(scaled.prepTime == "5 mins")
+    #expect(scaled.cookTime == "10 mins")
+    #expect(scaled.totalTime == "15 mins")
+    #expect(scaled.ingredients[0].text == "1½ lb shrimp")
+    #expect(scaled.ingredients[1].text == "3 tablespoons butter")
+    #expect(scaled.ingredients[2].text == "¾ cup white wine")
+    #expect(scaled.instructions[0].text == "Melt 3 tablespoons butter in a 10-inch skillet over medium heat.")
+    #expect(scaled.instructions[1].text == "Add shrimp and ¾ cup white wine; cook for 5 minutes.")
+}
+
 
 
 

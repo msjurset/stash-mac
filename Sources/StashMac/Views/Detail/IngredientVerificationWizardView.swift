@@ -70,6 +70,7 @@ struct IngredientVerificationWizardView: View {
     @State private var draftYield: String
     @State private var draftPrepTime: String
     @State private var draftCookTime: String
+    @State private var draftTotalTime: String
 
     // Phase 1: Ingredients state
     @State private var draftIngredients: [EditableIngredient]
@@ -78,6 +79,7 @@ struct IngredientVerificationWizardView: View {
     @State private var inlineFocusTrigger: Int = 0
     @State private var draggedIngredientID: UUID? = nil
     @State private var editingSectionStartIndex: Int? = nil
+    @State private var insertingSectionAtIndex: Int? = nil
     @State private var editingSectionDraft: String = ""
     @State private var sectionFocusTrigger: Int = 0
 
@@ -111,6 +113,7 @@ struct IngredientVerificationWizardView: View {
         self._draftYield = State(initialValue: recipe.yield ?? "")
         self._draftPrepTime = State(initialValue: recipe.prepTime ?? "")
         self._draftCookTime = State(initialValue: recipe.cookTime ?? "")
+        self._draftTotalTime = State(initialValue: recipe.totalTime ?? "")
 
         let initialIngRows: [EditableIngredient] = recipe.ingredients.map { ing in
             let formatted = FractionFormatter.format(ing.text)
@@ -766,28 +769,35 @@ struct IngredientVerificationWizardView: View {
                 Divider()
             }
 
-            // Metadata quick fields (Servings / Prep / Cook)
-            HStack(spacing: 12) {
+            // Metadata quick fields (Servings / Prep / Cook / Total)
+            HStack(spacing: 10) {
                 HStack(spacing: 4) {
                     Text("Servings:")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    FilterField(placeholder: "e.g. 4 to 6", text: $draftYield)
-                        .frame(width: 110)
+                    FilterField(placeholder: "e.g. 4", text: $draftYield)
+                        .frame(width: 95)
                 }
                 HStack(spacing: 4) {
                     Text("Prep:")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    FilterField(placeholder: "e.g. 15m", text: $draftPrepTime)
-                        .frame(width: 85)
+                    FilterField(placeholder: "e.g. 5 mins", text: $draftPrepTime)
+                        .frame(width: 78)
                 }
                 HStack(spacing: 4) {
                     Text("Cook:")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    FilterField(placeholder: "e.g. 30m", text: $draftCookTime)
-                        .frame(width: 85)
+                    FilterField(placeholder: "e.g. 10 mins", text: $draftCookTime)
+                        .frame(width: 78)
+                }
+                HStack(spacing: 4) {
+                    Text("Total:")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    FilterField(placeholder: "e.g. 15 mins", text: $draftTotalTime)
+                        .frame(width: 78)
                 }
                 Spacer()
                 Button {
@@ -812,8 +822,15 @@ struct IngredientVerificationWizardView: View {
                         ForEach(Array(draftIngredients.enumerated()), id: \.element.id) { idx, ing in
                             let trimmedSec = ing.section?.trimmingCharacters(in: .whitespacesAndNewlines)
                             let prevSec = idx > 0 ? draftIngredients[idx - 1].section?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
-                            if let sec = trimmedSec, !sec.isEmpty, (idx == 0 || sec != prevSec) {
-                                ingredientSectionHeaderRow(startIndex: idx, title: sec)
+                            if insertingSectionAtIndex == idx {
+                                newSectionHeaderRow(at: idx)
+                                    .id("new-section-\(idx)")
+                            } else if let sec = trimmedSec, !sec.isEmpty, (idx == 0 || sec != prevSec) {
+                                ingredientSectionHeaderRow(
+                                    startIndex: idx,
+                                    title: sec,
+                                    count: Self.contiguousSectionCount(in: draftIngredients, startingAt: idx)
+                                )
                             }
                             ingredientRow(index: idx, item: ing)
                                 .id(ing.id)
@@ -829,6 +846,13 @@ struct IngredientVerificationWizardView: View {
                     if newIdx >= 0 && newIdx < draftIngredients.count {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             proxy.scrollTo(draftIngredients[newIdx].id, anchor: .center)
+                        }
+                    }
+                }
+                .onChange(of: insertingSectionAtIndex) { _, newIdx in
+                    if let newIdx {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo("new-section-\(newIdx)", anchor: .center)
                         }
                     }
                 }
@@ -855,33 +879,6 @@ struct IngredientVerificationWizardView: View {
                 draftIngredients[index].text = newValue
             }
         )
-    }
-
-    private func ingredientSectionBinding(for index: Int) -> Binding<String> {
-        Binding(
-            get: {
-                guard index >= 0 && index < draftIngredients.count else { return "" }
-                return draftIngredients[index].section ?? ""
-            },
-            set: { newValue in
-                guard index >= 0 && index < draftIngredients.count else { return }
-                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                draftIngredients[index].section = trimmed.isEmpty ? nil : newValue
-            }
-        )
-    }
-
-    private var existingIngredientSections: [String] {
-        var seen: Set<String> = []
-        var result: [String] = []
-        for row in draftIngredients {
-            if let sec = row.section?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !sec.isEmpty,
-               seen.insert(sec).inserted {
-                result.append(sec)
-            }
-        }
-        return result
     }
 
     private var activeIngredientSpotlight: some View {
@@ -1007,96 +1004,168 @@ struct IngredientVerificationWizardView: View {
                 .focusable(false)
             }
 
-            // Section / group assignment bar
-            HStack(spacing: 6) {
-                Text("Section:")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+            // Section divider action bar
+            HStack(spacing: 8) {
+                let currentSec = draftIngredients[activeIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let prevSec = activeIndex > 0
+                    ? draftIngredients[activeIndex - 1].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : nil
+                let startsSection = (currentSec?.isEmpty == false) && (activeIndex == 0 || currentSec != prevSec)
 
-                FilterField(
-                    placeholder: "e.g. Pork, Gravy (optional)",
-                    text: ingredientSectionBinding(for: activeIndex),
-                    font: .systemFont(ofSize: 12, weight: .medium),
-                    onSubmit: {
-                        if let sec = draftIngredients[activeIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines) {
-                            draftIngredients[activeIndex].section = sec.isEmpty ? nil : sec
-                        }
-                    }
-                )
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .frame(width: 170)
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(Color(nsColor: .textBackgroundColor))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .strokeBorder(Color.secondary.opacity(0.24), lineWidth: 1)
-                )
-
-                if activeIndex + 1 < draftIngredients.count {
+                if !startsSection {
                     Button {
-                        let sec = draftIngredients[activeIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let normalized = (sec?.isEmpty == false) ? sec : nil
-                        draftIngredients[activeIndex].section = normalized
-                        Self.applySectionDownward(&draftIngredients, from: activeIndex, section: normalized)
+                        beginInsertSectionHeader(at: activeIndex)
                     } label: {
-                        Label("Fill Down", systemImage: "arrow.down.to.line")
-                            .font(.caption2.weight(.semibold))
+                        Label("Add Section Header Above #\(activeIndex + 1)", systemImage: "text.badge.plus")
+                            .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                     .focusable(false)
-                    .help("Apply this section (or clear it) for all ingredients below this row")
+                    .help("Insert a section header above ingredient #\(activeIndex + 1); applies to ingredients below until the next header")
                 }
 
-                if (draftIngredients[activeIndex].section ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-                    Button {
-                        draftIngredients[activeIndex].section = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .help("Clear section on this ingredient")
-                }
-
-                let existing = existingIngredientSections
-                if !existing.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            ForEach(existing, id: \.self) { sec in
-                                let isSelected = draftIngredients[activeIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines) == sec
-                                Button {
-                                    draftIngredients[activeIndex].section = isSelected ? nil : sec
-                                } label: {
-                                    Text(sec)
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(
-                                            isSelected ? Color.orange.opacity(0.24) : Color.primary.opacity(0.07),
-                                            in: Capsule()
-                                        )
-                                        .foregroundStyle(isSelected ? .orange : .secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .focusable(false)
-                                .help(isSelected ? "Remove section \(sec)" : "Assign section \(sec)")
-                            }
+                if let sec = currentSec, !sec.isEmpty,
+                   let secStart = Self.sectionStartIndex(in: draftIngredients, for: activeIndex) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "tag.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.orange)
+                        Text(sec)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                        Button {
+                            beginRenameSectionHeader(at: secStart, currentTitle: sec)
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
                         }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .help("Rename section \"\(sec)\"")
+
+                        Button {
+                            Self.removeSectionHeader(&draftIngredients, at: secStart)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .help("Remove section header \"\(sec)\"")
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.12), in: Capsule())
                 }
+
+                Spacer()
             }
         }
         .padding(14)
         .background(Color.orange.opacity(0.07))
     }
 
-    private func ingredientSectionHeaderRow(startIndex: Int, title: String) -> some View {
+    private func beginInsertSectionHeader(at index: Int) {
+        guard index >= 0 && index < draftIngredients.count else { return }
+        inlineEditingIndex = nil
+        editingSectionStartIndex = nil
+        activeIndex = index
+        editingSectionDraft = ""
+        insertingSectionAtIndex = index
+        sectionFocusTrigger += 1
+    }
+
+    private func beginRenameSectionHeader(at startIndex: Int, currentTitle: String) {
+        guard startIndex >= 0 && startIndex < draftIngredients.count else { return }
+        inlineEditingIndex = nil
+        insertingSectionAtIndex = nil
+        editingSectionDraft = currentTitle
+        editingSectionStartIndex = startIndex
+        sectionFocusTrigger += 1
+    }
+
+    private func newSectionHeaderRow(at index: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "tag.fill")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.orange)
+
+            FilterField(
+                placeholder: "Section header (e.g. For the Sauce)…",
+                text: $editingSectionDraft,
+                font: .systemFont(ofSize: 12, weight: .bold),
+                autoFocus: true,
+                focusTrigger: sectionFocusTrigger,
+                onSubmit: {
+                    commitNewSection(at: index)
+                },
+                onKey: { key in
+                    if key == .escape {
+                        insertingSectionAtIndex = nil
+                        return true
+                    }
+                    return false
+                },
+                onEndEditing: {
+                    if insertingSectionAtIndex == index {
+                        commitNewSection(at: index)
+                    }
+                }
+            )
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .frame(maxWidth: 260)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(Color.orange, lineWidth: 1.4)
+            )
+
+            Button("Add") {
+                commitNewSection(at: index)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.mini)
+            .focusable(false)
+            .disabled(editingSectionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            Button {
+                insertingSectionAtIndex = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help("Cancel")
+
+            Rectangle()
+                .fill(Color.orange.opacity(0.25))
+                .frame(height: 1)
+        }
+        .padding(.top, index == 0 ? 2 : 10)
+        .padding(.bottom, 2)
+        .padding(.horizontal, 4)
+    }
+
+    private func commitNewSection(at index: Int) {
+        let trimmed = editingSectionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            Self.insertSectionHeader(&draftIngredients, at: index, title: trimmed)
+        }
+        insertingSectionAtIndex = nil
+    }
+
+    private func ingredientSectionHeaderRow(startIndex: Int, title: String, count: Int) -> some View {
         let isEditing = editingSectionStartIndex == startIndex
         return HStack(spacing: 8) {
             Image(systemName: "tag.fill")
@@ -1142,11 +1211,16 @@ struct IngredientVerificationWizardView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.orange)
                     .onTapGesture {
-                        editingSectionDraft = title
-                        editingSectionStartIndex = startIndex
-                        sectionFocusTrigger += 1
+                        beginRenameSectionHeader(at: startIndex, currentTitle: title)
                     }
                     .help("Click to rename this ingredient section")
+
+                Text("\(count)")
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.orange.opacity(0.85))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
             }
 
             Rectangle()
@@ -1155,9 +1229,7 @@ struct IngredientVerificationWizardView: View {
 
             if !isEditing {
                 Button {
-                    editingSectionDraft = title
-                    editingSectionStartIndex = startIndex
-                    sectionFocusTrigger += 1
+                    beginRenameSectionHeader(at: startIndex, currentTitle: title)
                 } label: {
                     Image(systemName: "pencil")
                         .font(.system(size: 10, weight: .semibold))
@@ -1168,7 +1240,7 @@ struct IngredientVerificationWizardView: View {
                 .help("Rename section")
 
                 Button {
-                    Self.clearContiguousSection(&draftIngredients, startingAt: startIndex)
+                    Self.removeSectionHeader(&draftIngredients, at: startIndex)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
@@ -1176,7 +1248,7 @@ struct IngredientVerificationWizardView: View {
                 }
                 .buttonStyle(.plain)
                 .focusable(false)
-                .help("Remove section header from this group")
+                .help("Remove section header (merges ingredients into the section above)")
             }
         }
         .padding(.top, startIndex == 0 ? 2 : 10)
@@ -1187,25 +1259,107 @@ struct IngredientVerificationWizardView: View {
     private func commitSectionRename(from startIndex: Int) {
         let trimmed = editingSectionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            Self.clearContiguousSection(&draftIngredients, startingAt: startIndex)
+            Self.removeSectionHeader(&draftIngredients, at: startIndex)
         } else {
             Self.renameContiguousSection(&draftIngredients, startingAt: startIndex, to: trimmed)
         }
         editingSectionStartIndex = nil
     }
 
-    /// Sets `section` on `items[startIndex...]` so the user can bucket a flat list in two clicks.
-    static func applySectionDownward(
+    /// Inserts a section divider at `startIndex`, applying `title` to `items[startIndex]`
+    /// and every contiguous row below it that previously shared `items[startIndex]`'s section.
+    /// Existing sections further down the list are preserved untouched.
+    static func insertSectionHeader(
         _ items: inout [EditableIngredient],
-        from startIndex: Int,
-        section: String?
+        at startIndex: Int,
+        title: String
     ) {
         guard startIndex >= 0 && startIndex < items.count else { return }
-        let normalized = section?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let value = (normalized?.isEmpty == false) ? normalized : nil
-        for i in startIndex..<items.count {
-            items[i].section = value
+        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let original = items[startIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originalNorm = (original?.isEmpty == false) ? original : nil
+        var i = startIndex
+        while i < items.count {
+            let cur = items[i].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let curNorm = (cur?.isEmpty == false) ? cur : nil
+            if curNorm != originalNorm { break }
+            items[i].section = cleaned
+            i += 1
         }
+    }
+
+    /// Removes the section divider at `startIndex`, merging its contiguous rows into the
+    /// section immediately above (`startIndex - 1`), or clearing to `nil` if `startIndex == 0`.
+    static func removeSectionHeader(
+        _ items: inout [EditableIngredient],
+        at startIndex: Int
+    ) {
+        guard startIndex >= 0 && startIndex < items.count else { return }
+        let target = items[startIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetNorm = (target?.isEmpty == false) ? target : nil
+        let inherited: String? = startIndex > 0
+            ? {
+                let prev = items[startIndex - 1].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (prev?.isEmpty == false) ? prev : nil
+            }()
+            : nil
+        var i = startIndex
+        while i < items.count {
+            let cur = items[i].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let curNorm = (cur?.isEmpty == false) ? cur : nil
+            if curNorm != targetNorm { break }
+            items[i].section = inherited
+            i += 1
+        }
+    }
+
+    /// Returns the starting index of the contiguous section containing `index`, or `nil` if ungrouped.
+    static func sectionStartIndex(in items: [EditableIngredient], for index: Int) -> Int? {
+        guard index >= 0 && index < items.count else { return nil }
+        let sec = items[index].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sec, !sec.isEmpty else { return nil }
+        var start = index
+        while start > 0 {
+            let prev = items[start - 1].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if prev != sec { break }
+            start -= 1
+        }
+        return start
+    }
+
+    /// Returns the number of contiguous rows starting at `startIndex` that share its section.
+    static func contiguousSectionCount(in items: [EditableIngredient], startingAt startIndex: Int) -> Int {
+        guard startIndex >= 0 && startIndex < items.count else { return 0 }
+        let sec = items[startIndex].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sec, !sec.isEmpty else { return 0 }
+        var count = 0
+        var i = startIndex
+        while i < items.count {
+            let cur = items[i].section?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cur != sec { break }
+            count += 1
+            i += 1
+        }
+        return count
+    }
+
+    /// Reorders an ingredient and adopts the destination row's section so dragging
+    /// across a section divider moves the ingredient cleanly into the target section.
+    static func reorderIngredient(
+        _ items: inout [EditableIngredient],
+        from sourceIndex: Int,
+        to destinationIndex: Int
+    ) {
+        guard sourceIndex != destinationIndex,
+              sourceIndex >= 0, sourceIndex < items.count,
+              destinationIndex >= 0, destinationIndex < items.count else {
+            return
+        }
+        let targetSection = items[destinationIndex].section
+        var moved = items.remove(at: sourceIndex)
+        moved.section = targetSection
+        items.insert(moved, at: destinationIndex)
     }
 
     /// Renames all contiguous rows starting at `startIndex` that share its section.
@@ -1239,6 +1393,9 @@ struct IngredientVerificationWizardView: View {
         let isCurrent = index == activeIndex
         let isInlineEditing = inlineEditingIndex == index
         let isBeingDragged = draggedIngredientID == item.id
+        let hasSection = (item.section?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        let prevSec = index > 0 ? draftIngredients[index - 1].section?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let startsSection = hasSection && (index == 0 || item.section?.trimmingCharacters(in: .whitespacesAndNewlines) != prevSec)
 
         return HStack(spacing: 10) {
             Image(systemName: "line.3.horizontal")
@@ -1320,6 +1477,20 @@ struct IngredientVerificationWizardView: View {
                     .foregroundStyle(.orange)
             }
 
+            if !startsSection && insertingSectionAtIndex != index {
+                Button {
+                    beginInsertSectionHeader(at: index)
+                } label: {
+                    Image(systemName: "text.badge.plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary.opacity(0.8))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .help("Insert section header above this ingredient")
+            }
+
             if draftIngredients.count > 1 {
                 HStack(spacing: 2) {
                     if index > 0 {
@@ -1393,6 +1564,16 @@ struct IngredientVerificationWizardView: View {
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(isCurrent ? Color.orange : (item.hasOCRSuspicion && !item.isConfirmed ? Color.orange.opacity(0.45) : Color.clear), lineWidth: isCurrent ? 1.5 : 1)
         )
+        .overlay(alignment: .leading) {
+            if hasSection {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.orange.opacity(isCurrent ? 0.9 : 0.45))
+                    .frame(width: 3)
+                    .padding(.vertical, 5)
+                    .padding(.leading, 2)
+            }
+        }
+        .padding(.leading, hasSection ? 8 : 0)
         .opacity(isBeingDragged ? 0.55 : 1.0)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
@@ -1434,7 +1615,7 @@ struct IngredientVerificationWizardView: View {
             ? draftIngredients[activeIndex].id
             : nil
         withAnimation(.easeInOut(duration: 0.16)) {
-            Self.reorderItems(&draftIngredients, from: sourceIndex, to: destinationIndex)
+            Self.reorderIngredient(&draftIngredients, from: sourceIndex, to: destinationIndex)
             if let activeID, let updatedActive = draftIngredients.firstIndex(where: { $0.id == activeID }) {
                 activeIndex = updatedActive
             }
@@ -1768,15 +1949,35 @@ struct IngredientVerificationWizardView: View {
 
             if isInlineEditing {
                 VStack(alignment: .leading, spacing: 6) {
-                    FilterField(
-                        placeholder: "Optional step title…",
-                        text: stepTitleBinding(for: index),
-                        font: .systemFont(ofSize: 13, weight: .semibold)
-                    )
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: .textBackgroundColor)))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.secondary.opacity(0.35), lineWidth: 1))
+                    HStack(spacing: 6) {
+                        FilterField(
+                            placeholder: "Optional step title…",
+                            text: stepTitleBinding(for: index),
+                            font: .systemFont(ofSize: 13, weight: .semibold),
+                            onSubmit: {
+                                inlineStepFocusTrigger += 1
+                            },
+                            onKey: { key in
+                                if key == .escape {
+                                    commitInlineStepEdit(at: index, markVerified: false)
+                                    return true
+                                }
+                                return false
+                            }
+                        )
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: .textBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.secondary.opacity(0.35), lineWidth: 1))
+
+                        Button("Done") {
+                            commitInlineStepEdit(at: index, markVerified: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .focusable(false)
+                        .help("Finish inline editing (Esc)")
+                    }
 
                     FilterField(
                         placeholder: "Edit step instructions…",
@@ -1794,11 +1995,6 @@ struct IngredientVerificationWizardView: View {
                                 return true
                             }
                             return false
-                        },
-                        onEndEditing: {
-                            if inlineEditingStepIndex == index {
-                                commitInlineStepEdit(at: index, markVerified: false)
-                            }
                         }
                     )
                     .padding(.horizontal, 6)
@@ -2369,6 +2565,7 @@ struct IngredientVerificationWizardView: View {
         updated.yield = draftYield.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : FractionFormatter.format(draftYield.trimmingCharacters(in: .whitespacesAndNewlines))
         updated.prepTime = draftPrepTime.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftPrepTime.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.cookTime = draftCookTime.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCookTime.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.totalTime = draftTotalTime.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftTotalTime.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.ingredients = cleanIngredients
         updated.instructions = cleanInstructions
         updated.verifiedAt = formatter.string(from: Date())
@@ -2451,7 +2648,7 @@ private struct IngredientReorderDropDelegate: DropDelegate {
             : nil
         inlineEditingIndex = nil
         withAnimation(.easeInOut(duration: 0.14)) {
-            IngredientVerificationWizardView.reorderItems(&items, from: fromIndex, to: toIndex)
+            IngredientVerificationWizardView.reorderIngredient(&items, from: fromIndex, to: toIndex)
             if let activeID, let newActive = items.firstIndex(where: { $0.id == activeID }) {
                 activeIndex = newActive
             }

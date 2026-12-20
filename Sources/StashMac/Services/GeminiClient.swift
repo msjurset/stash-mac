@@ -103,18 +103,33 @@ struct GeminiProvider: AIProvider {
             contents: [Content(parts: parts)],
             generationConfig: generationConfigForCurrentModel()
         )
+        let nonVerbatimParts: [Part] = [Part(text: Self.nonVerbatimIdentifyPrompt, inlineData: nil)] + parts.dropFirst()
+        let nonVerbatimBody = IdBody(
+            contents: [Content(parts: nonVerbatimParts)],
+            generationConfig: generationConfigForCurrentModel()
+        )
+        func runWithRecitationFallback(using key: String) async throws -> AIIdentifyResult {
+            let result = try await postGenerateDetailed(apiKey: key, body: body)
+            if !result.text.isEmpty {
+                return AIResponseParser.parse(result.text)
+            }
+            if result.shouldRetryNonVerbatim {
+                logGemini("Empty/recitation response (finishReason=\(result.finishReason ?? "nil")); retrying once with non-verbatim recipe prompt")
+                let retry = try await postGenerateDetailed(apiKey: key, body: nonVerbatimBody)
+                if !retry.text.isEmpty {
+                    return AIResponseParser.parse(retry.text)
+                }
+            }
+            throw GeminiError.emptyResponse
+        }
         do {
-            let raw = try await postGenerate(apiKey: apiKey, body: body)
-            guard !raw.isEmpty else { throw GeminiError.emptyResponse }
-            return AIResponseParser.parse(raw)
+            return try await runWithRecitationFallback(using: apiKey)
         } catch let error as GeminiError {
             if shouldFailover(error) {
                 if let paidKey = paidApiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !paidKey.isEmpty {
                     if isFailoverApproved {
                         logGemini("Free-tier quota or capacity reached on primary key. Failing over immediately to paid key on pass 1...")
-                        let raw = try await postGenerate(apiKey: paidKey, body: body)
-                        guard !raw.isEmpty else { throw GeminiError.emptyResponse }
-                        return AIResponseParser.parse(raw)
+                        return try await runWithRecitationFallback(using: paidKey)
                     } else {
                         throw GeminiFailoverApprovalRequiredError(operation: "identify")
                     }
@@ -193,14 +208,19 @@ struct GeminiProvider: AIProvider {
     private struct GenerateResponse: Decodable {
         let candidates: [Candidate]?
         let usageMetadata: UsageMetadata?
+        let promptFeedback: PromptFeedback?
         struct Candidate: Decodable {
             let content: Content?
+            let finishReason: String?
             struct Content: Decodable {
                 let parts: [Part]?
                 struct Part: Decodable {
                     let text: String?
                 }
             }
+        }
+        struct PromptFeedback: Decodable {
+            let blockReason: String?
         }
         struct UsageMetadata: Decodable {
             let promptTokenCount: Int?
@@ -209,9 +229,41 @@ struct GeminiProvider: AIProvider {
         }
     }
 
+    private struct DetailedGenerateResult {
+        let text: String
+        let finishReason: String?
+        let blockReason: String?
+        let candidatesTokenCount: Int?
+
+        var shouldRetryNonVerbatim: Bool {
+            if finishReason?.uppercased() == "RECITATION" { return true }
+            return blockReason == nil && (candidatesTokenCount ?? 0) == 0
+        }
+    }
+
+    private static let nonVerbatimIdentifyPrompt = """
+    Identify the subject of these photos. Do NOT quote, copy, or transcribe any published story, headnote, or prose verbatim.
+
+    Respond with exactly these four sections, no preamble, no markdown:
+
+    TITLE: <exact recipe title or subject name>
+    NOTES: <If a recipe is visible in any photo, output ONLY a factual structured recipe:
+    1. A brief original 1-sentence summary of the dish.
+    2. Prep Time / Cook Time / Total Time / Servings (if visible).
+    3. "Ingredients:" followed by one "- <quantity> <unit> <ingredient>" bullet per line.
+    4. "Instructions:" followed by concise numbered cooking steps paraphrased in your own words (preserving exact temperatures, times, and quantities).
+    If not a recipe, write a brief original 2 to 4 sentence summary of the subject.>
+    TRANSCRIPT: NONE
+    NATURE: NONE
+    """
+
     // MARK: - HTTP
 
     private func postGenerate<T: Encodable>(apiKey: String, body: T) async throws -> String {
+        try await postGenerateDetailed(apiKey: apiKey, body: body).text
+    }
+
+    private func postGenerateDetailed<T: Encodable>(apiKey: String, body: T) async throws -> DetailedGenerateResult {
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw GeminiError.missingKey
         }
@@ -221,6 +273,8 @@ struct GeminiProvider: AIProvider {
             effectiveModel = "gemini-4-hydrogen"
         case "gemini-3.1-pro":
             effectiveModel = "gemini-3.1-pro-preview"
+        case "gemini-2.5-flash-lite":
+            effectiveModel = "gemini-3.5-flash-lite"
         default:
             effectiveModel = model
         }
@@ -270,14 +324,19 @@ struct GeminiProvider: AIProvider {
                     )
                 }
             }
-            let firstText = decoded.candidates?
-                .first?
+            let firstCandidate = decoded.candidates?.first
+            let firstText = firstCandidate?
                 .content?
                 .parts?
                 .compactMap { $0.text }
                 .first?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return firstText ?? ""
+            return DetailedGenerateResult(
+                text: firstText ?? "",
+                finishReason: firstCandidate?.finishReason,
+                blockReason: decoded.promptFeedback?.blockReason,
+                candidatesTokenCount: decoded.usageMetadata?.candidatesTokenCount
+            )
         } catch {
             let text = String(data: data, encoding: .utf8) ?? ""
             throw GeminiError.decode("\(error.localizedDescription) — head: \(text.prefix(160))")

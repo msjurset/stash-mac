@@ -65,11 +65,13 @@ struct CookingWizardView: View {
     @Environment(\.dismiss) private var dismiss
 
     let recipe: RecipeData
-    var onFinishCooking: ((Int?, String?) -> Void)? = nil
+    var initialScaleFactor: Double = 1.0
+    var onFinishCooking: ((Int?, String?, Int?) -> Void)? = nil
 
     @AppStorage("cookingVoiceID") private var voiceID: String = "default"
     @AppStorage("cookingAutoSpeak") private var autoSpeak: Bool = false
 
+    @State private var scaleFactor: Double = 1.0
     @State private var currentStepIndex: Int = 0
     @State private var completedSteps: Set<Int> = []
     @State private var checkedIngredients: Set<String> = []
@@ -77,14 +79,31 @@ struct CookingWizardView: View {
     @State private var logAsCooked: Bool = true
     @State private var cookRating: Int = 0
     @State private var cookNote: String = ""
+    @State private var remindAfterEating: Bool = true
+    @State private var remindDelayMinutes: Int = 45
     @State private var hasLoggedSession: Bool = false
     @State private var keyMonitor: Any?
     @State private var sleepAssertionID: IOPMAssertionID = 0
     @State private var processActivityToken: NSObjectProtocol?
     @State private var speechController = CookingSpeechController()
 
+    init(
+        recipe: RecipeData,
+        initialScaleFactor: Double = 1.0,
+        onFinishCooking: ((Int?, String?, Int?) -> Void)? = nil
+    ) {
+        self.recipe = recipe
+        self.initialScaleFactor = initialScaleFactor
+        self.onFinishCooking = onFinishCooking
+        self._scaleFactor = State(initialValue: initialScaleFactor)
+    }
+
+    private var scaledRecipe: RecipeData {
+        RecipeScaler.scale(recipe: recipe, factor: scaleFactor)
+    }
+
     private var steps: [RecipeInstruction] {
-        recipe.instructions
+        scaledRecipe.instructions
     }
 
     private var totalSteps: Int {
@@ -202,7 +221,7 @@ struct CookingWizardView: View {
                             .font(.system(size: 14))
                             .foregroundStyle(.secondary)
                     }
-                    if let yld = recipe.yield, !yld.isEmpty {
+                    if let yld = scaledRecipe.yield, !yld.isEmpty {
                         Text("• \(yld)")
                             .font(.system(size: 14))
                             .foregroundStyle(.secondary)
@@ -211,6 +230,12 @@ struct CookingWizardView: View {
             }
 
             Spacer()
+
+            ServingsScalerControl(
+                baseYield: recipe.yield,
+                scaleFactor: $scaleFactor,
+                compact: true
+            )
 
             if !isFinished && totalSteps > 0 {
                 Button {
@@ -291,7 +316,10 @@ struct CookingWizardView: View {
         return Self.matchedIngredientIndices(
             stepIndex: currentStepIndex,
             steps: steps.map(\.text),
-            ingredients: recipe.ingredients.map(\.text)
+            ingredients: scaledRecipe.ingredients.map(\.text),
+            stepTitles: steps.map(\.title),
+            stepSections: steps.map(\.section),
+            ingredientSections: scaledRecipe.ingredients.map(\.section)
         )
     }
 
@@ -333,14 +361,14 @@ struct CookingWizardView: View {
             ScrollViewReader { ingProxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        ForEach(Array(recipe.ingredients.enumerated()), id: \.offset) { idx, ing in
-                            let key = "\(idx)-\(ing.text)"
+                        ForEach(Array(scaledRecipe.ingredients.enumerated()), id: \.offset) { idx, ing in
+                            let key = "\(idx)"
                             let isChecked = checkedIngredients.contains(key)
                             let isUsedInCurrentStep = activeMatchedIndices.contains(idx)
 
                             VStack(alignment: .leading, spacing: 5) {
                                 if let sec = ing.section, !sec.isEmpty,
-                                   (idx == 0 || recipe.ingredients[idx - 1].section != sec) {
+                                   (idx == 0 || scaledRecipe.ingredients[idx - 1].section != sec) {
                                     Text(sec.uppercased())
                                         .font(.system(size: 12, weight: .bold))
                                         .foregroundStyle(.orange)
@@ -406,11 +434,15 @@ struct CookingWizardView: View {
     }
 
     /// Computes the set of ingredient indices highlighted for `stepIndex`, combining lexical/compound
-    /// disambiguation (`stepMentionsIngredient`) with recipe-wide sequential consumption and gap pruning.
+    /// disambiguation (`stepMentionsIngredient`), section-aware duplicate resolution, recipe-wide
+    /// sequential consumption, and gap pruning.
     static func matchedIngredientIndices(
         stepIndex: Int,
         steps: [String],
-        ingredients: [String]
+        ingredients: [String],
+        stepTitles: [String?] = [],
+        stepSections: [String?] = [],
+        ingredientSections: [String?] = []
     ) -> Set<Int> {
         guard stepIndex >= 0, stepIndex < steps.count, !ingredients.isEmpty else { return [] }
 
@@ -436,6 +468,12 @@ struct CookingWizardView: View {
 
         let isGarnishIng: [Bool] = ingredients.map { hasGarnishOrServingRole(normalizeText($0)) }
         let isDividedIng: [Bool] = ingredients.map { isDividedIngredientLine(normalizeText($0)) }
+        let ingSigTokens: [Set<String>] = ingredients.map { Set(significantIngredientTokens($0)) }
+        let ingSectionTokens: [Set<String>] = ingredients.indices.map { idx in
+            guard idx < ingredientSections.count, let sec = ingredientSections[idx] else { return [] }
+            return meaningfulSectionTokens(sec)
+        }
+        let ingLeadQty: [(amount: String, unit: String)?] = ingredients.map { extractLeadingQuantityUnit($0) }
 
         var matchedInGarnishStep = Set<Int>()
         var everExplicitlyMatched = Set<Int>()
@@ -470,6 +508,15 @@ struct CookingWizardView: View {
             let isGarnishStep = isFinalStep || !stepTokens.isDisjoint(with: garnishStepKeywords)
             let stepAllowsReuse = stepHasSplitOrRemainderPhrase(normalizedStep)
 
+            // Build section-affinity tokens from this step's title, section, and body.
+            let stepTitleSecTokens: Set<String> = {
+                var combined = ""
+                if sIdx < stepTitles.count, let t = stepTitles[sIdx] { combined += " " + t }
+                if sIdx < stepSections.count, let s = stepSections[sIdx] { combined += " " + s }
+                return meaningfulSectionTokens(combined)
+            }()
+            let stepAllSectionTokens = stepTitleSecTokens.union(meaningfulSectionTokens(stepText))
+
             // 1. Per-ingredient lexical match for step `sIdx`
             var matched = Set<Int>()
             for (idx, ing) in ingredients.enumerated() {
@@ -488,6 +535,66 @@ struct CookingWizardView: View {
             for idx in matched {
                 if consumedByEarlierSteps.contains(idx) && !isDividedIng[idx] && !stepAllowsReuse {
                     matched.remove(idx)
+                }
+            }
+
+            // 2b. Duplicate / Repeated Ingredient Resolution across sections (e.g., "1 tsp Italian seasoning"
+            //     or "olive oil" appearing in both "For the Meatballs" and "For the Soup"):
+            //     A single step should claim only ONE copy of an identical core ingredient so earlier
+            //     steps don't prematurely consume the later section's copy.
+            if matched.count > 1 && !stepTokens.contains("both") {
+                var bySignature: [String: [Int]] = [:]
+                for idx in matched {
+                    let sig = ingSigTokens[idx].sorted().joined(separator: "|")
+                    guard !sig.isEmpty else { continue }
+                    bySignature[sig, default: []].append(idx)
+                }
+                let uniqueMatched = matched.filter { idx in
+                    let sig = ingSigTokens[idx].sorted().joined(separator: "|")
+                    return (bySignature[sig]?.count ?? 0) == 1
+                }
+                let anchorCenter: Double? = uniqueMatched.isEmpty
+                    ? nil
+                    : Double(uniqueMatched.reduce(0, +)) / Double(uniqueMatched.count)
+
+                for (_, group) in bySignature where group.count > 1 {
+                    let sortedGroup = group.sorted()
+                    // Check if any candidate's section explicitly matches this step's title/section.
+                    let anyTitleSectionMatch = sortedGroup.contains { idx in
+                        !ingSectionTokens[idx].isEmpty && !ingSectionTokens[idx].isDisjoint(with: stepTitleSecTokens)
+                    }
+                    let best = sortedGroup.max { a, b in
+                        let scoreA = duplicateCandidateScore(
+                            idx: a,
+                            normalizedStep: normalizedStep,
+                            stepTitleSecTokens: stepTitleSecTokens,
+                            stepAllSectionTokens: stepAllSectionTokens,
+                            anyTitleSectionMatch: anyTitleSectionMatch,
+                            ingSectionTokens: ingSectionTokens[a],
+                            leadQty: ingLeadQty[a],
+                            isConsumed: consumedByEarlierSteps.contains(a),
+                            anchorCenter: anchorCenter
+                        )
+                        let scoreB = duplicateCandidateScore(
+                            idx: b,
+                            normalizedStep: normalizedStep,
+                            stepTitleSecTokens: stepTitleSecTokens,
+                            stepAllSectionTokens: stepAllSectionTokens,
+                            anyTitleSectionMatch: anyTitleSectionMatch,
+                            ingSectionTokens: ingSectionTokens[b],
+                            leadQty: ingLeadQty[b],
+                            isConsumed: consumedByEarlierSteps.contains(b),
+                            anchorCenter: anchorCenter
+                        )
+                        if scoreA != scoreB { return scoreA < scoreB }
+                        // Tie-breaker: prefer earlier index in the recipe.
+                        return a > b
+                    }
+                    if let best {
+                        for idx in sortedGroup where idx != best {
+                            matched.remove(idx)
+                        }
+                    }
                 }
             }
 
@@ -633,6 +740,118 @@ struct CookingWizardView: View {
             || normalizedStep.contains("other half")
             || normalizedStep.contains("second half")
             || normalizedStep.contains("reserved")
+    }
+
+    private static func meaningfulSectionTokens(_ text: String) -> Set<String> {
+        let stop: Set<String> = [
+            "for", "the", "and", "with", "from", "your", "make", "making", "prep", "prepare",
+            "cook", "cooking", "assemble", "serving", "serve", "step", "part", "ingredients",
+            "pantry", "optional", "all", "into", "then"
+        ]
+        return Set(
+            normalizeText(text)
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count >= 3 && !stop.contains($0) && !$0.allSatisfy(\.isNumber) }
+        )
+    }
+
+    private static func canonicalUnit(_ raw: String) -> String {
+        switch raw {
+        case "tbsp", "tbs", "tablespoon", "tablespoons": return "tbsp"
+        case "tsp", "teaspoon", "teaspoons": return "tsp"
+        case "cup", "cups": return "cup"
+        case "oz", "ounce", "ounces": return "oz"
+        case "lb", "lbs", "pound", "pounds": return "lb"
+        default: return raw
+        }
+    }
+
+    private static func extractLeadingQuantityUnit(_ ingredientLine: String) -> (amount: String, unit: String)? {
+        let normalized = normalizeText(ingredientLine)
+            .replacingOccurrences(of: "½", with: "1/2")
+            .replacingOccurrences(of: "¼", with: "1/4")
+            .replacingOccurrences(of: "¾", with: "3/4")
+            .replacingOccurrences(of: "⅓", with: "1/3")
+            .replacingOccurrences(of: "⅔", with: "2/3")
+            .replacingOccurrences(of: "⅛", with: "1/8")
+        guard let re = try? NSRegularExpression(
+            pattern: #"^\s*(\d+(?:\s+\d+/\d+|/\d+|\.\d+)?)\s+(tbsp|tbs|tablespoons?|tsp|teaspoons?|cups?|oz|ounces?|lbs?|pounds?)\b"#,
+            options: [.caseInsensitive]
+        ) else { return nil }
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        guard let m = re.firstMatch(in: normalized, range: range),
+              m.numberOfRanges >= 3,
+              let amtR = Range(m.range(at: 1), in: normalized),
+              let unitR = Range(m.range(at: 2), in: normalized) else {
+            return nil
+        }
+        return (String(normalized[amtR]), canonicalUnit(String(normalized[unitR])))
+    }
+
+    private static func stepMentionsQuantityUnit(_ normalizedStep: String, qty: (amount: String, unit: String)) -> Bool {
+        let stepNorm = normalizedStep
+            .replacingOccurrences(of: "½", with: "1/2")
+            .replacingOccurrences(of: "¼", with: "1/4")
+            .replacingOccurrences(of: "¾", with: "3/4")
+            .replacingOccurrences(of: "⅓", with: "1/3")
+            .replacingOccurrences(of: "⅔", with: "2/3")
+            .replacingOccurrences(of: "⅛", with: "1/8")
+        let unitVariants: [String]
+        switch qty.unit {
+        case "tbsp": unitVariants = ["tbsp", "tbs", "tablespoon", "tablespoons"]
+        case "tsp": unitVariants = ["tsp", "teaspoon", "teaspoons"]
+        case "cup": unitVariants = ["cup", "cups"]
+        case "oz": unitVariants = ["oz", "ounce", "ounces"]
+        case "lb": unitVariants = ["lb", "lbs", "pound", "pounds"]
+        default: unitVariants = [qty.unit]
+        }
+        for u in unitVariants {
+            if stepNorm.contains("\(qty.amount) \(u)") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func duplicateCandidateScore(
+        idx: Int,
+        normalizedStep: String,
+        stepTitleSecTokens: Set<String>,
+        stepAllSectionTokens: Set<String>,
+        anyTitleSectionMatch: Bool,
+        ingSectionTokens: Set<String>,
+        leadQty: (amount: String, unit: String)?,
+        isConsumed: Bool,
+        anchorCenter: Double?
+    ) -> Double {
+        var score = 0.0
+        if !ingSectionTokens.isEmpty {
+            let titleOverlap = ingSectionTokens.contains { tok in
+                tokenSetMatches(stepTitleSecTokens, word: tok)
+            }
+            let bodyOverlap = ingSectionTokens.contains { tok in
+                tokenSetMatches(stepAllSectionTokens, word: tok)
+            }
+            if titleOverlap {
+                score += 100.0
+            } else if anyTitleSectionMatch {
+                score -= 50.0
+            } else if bodyOverlap {
+                score += 40.0
+            }
+        }
+        if let leadQty, stepMentionsQuantityUnit(normalizedStep, qty: leadQty) {
+            score += 35.0
+        }
+        if !isConsumed {
+            score += 25.0
+        }
+        if let anchorCenter {
+            // Closer to the step's other matched ingredients gets up to +15 points.
+            let dist = abs(Double(idx) - anchorCenter)
+            score += max(0.0, 15.0 - dist * 1.5)
+        }
+        return score
     }
 
     /// Highlights ingredients in the sidebar whose core culinary noun/phrase appears in the active step text,
@@ -887,8 +1106,30 @@ struct CookingWizardView: View {
             .lowercased()
     }
 
+    private static let culinarySynonyms: [String: Set<String>] = [
+        "parmigiano": ["parmesan", "parm"],
+        "parmesan": ["parmigiano", "parm"],
+        "parm": ["parmesan", "parmigiano"],
+        "scallion": ["green"],
+        "scallions": ["green"],
+        "cornstarch": ["starch"],
+        "breadcrumbs": ["panko", "crumbs"],
+        "panko": ["breadcrumbs", "crumbs"],
+        "chili": ["chile", "chiles", "chilies"],
+        "chile": ["chili", "chilies", "chiles"],
+        "evoo": ["olive"]
+    ]
+
     private static func tokenSetMatches(_ stepTokens: Set<String>, word: String) -> Bool {
         if stepTokens.contains(word) { return true }
+        if let syns = culinarySynonyms[word], !stepTokens.isDisjoint(with: syns) {
+            // Guard "green" synonym for scallions so it only fires if onion(s) also appears.
+            if word == "scallion" || word == "scallions" {
+                if stepTokens.contains("onion") || stepTokens.contains("onions") { return true }
+            } else {
+                return true
+            }
+        }
         if stepTokens.contains(word + "s") || stepTokens.contains(word + "es") || stepTokens.contains(word + "d") || stepTokens.contains(word + "ed") {
             return true
         }
@@ -1099,9 +1340,9 @@ struct CookingWizardView: View {
 
                         FlowLayout(spacing: 8) {
                             ForEach(matchedSorted, id: \.self) { ingIdx in
-                                if ingIdx >= 0 && ingIdx < recipe.ingredients.count {
-                                    let ing = recipe.ingredients[ingIdx]
-                                    let key = "\(ingIdx)-\(ing.text)"
+                                if ingIdx >= 0 && ingIdx < scaledRecipe.ingredients.count {
+                                    let ing = scaledRecipe.ingredients[ingIdx]
+                                    let key = "\(ingIdx)"
                                     let isChecked = checkedIngredients.contains(key)
 
                                     Button {
@@ -1208,6 +1449,9 @@ struct CookingWizardView: View {
                         ForEach(1...5, id: \.self) { star in
                             Button {
                                 cookRating = (cookRating == star) ? 0 : star
+                                if cookRating > 0 {
+                                    remindAfterEating = false
+                                }
                             } label: {
                                 Image(systemName: star <= cookRating ? "star.fill" : "star")
                                     .font(.system(size: 18))
@@ -1223,6 +1467,49 @@ struct CookingWizardView: View {
                         text: $cookNote
                     )
                     .frame(maxWidth: .infinity)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        remindAfterEating.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: remindAfterEating ? "bell.badge.fill" : "bell.slash")
+                                .font(.system(size: 13))
+                                .foregroundStyle(remindAfterEating ? Color.orange : Color.secondary)
+                            Text("Follow up to rate after eating")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(remindAfterEating ? .primary : .secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+
+                    if remindAfterEating {
+                        HStack(spacing: 4) {
+                            ForEach([(30, "30m"), (45, "45m"), (60, "1h"), (120, "2h")], id: \.0) { mins, label in
+                                let selected = remindDelayMinutes == mins
+                                Button {
+                                    remindDelayMinutes = mins
+                                } label: {
+                                    Text(label)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            selected ? Color.orange.opacity(0.22) : Color.primary.opacity(0.06),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(selected ? .orange : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .focusable(false)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 0)
                 }
             }
         }
@@ -1244,7 +1531,8 @@ struct CookingWizardView: View {
             let finalRating = cookRating > 0 ? cookRating : nil
             let trimmedNote = cookNote.trimmingCharacters(in: .whitespacesAndNewlines)
             let finalNote = trimmedNote.isEmpty ? nil : trimmedNote
-            onFinishCooking?(finalRating, finalNote)
+            let followUp: Int? = remindAfterEating ? remindDelayMinutes : nil
+            onFinishCooking?(finalRating, finalNote, followUp)
         }
         dismiss()
     }

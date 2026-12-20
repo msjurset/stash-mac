@@ -11,7 +11,7 @@ struct RecipeCardView: View {
 
     let item: StashItem
     let recipe: RecipeData
-    var onStartCooking: () -> Void
+    var onStartCooking: (_ scaleFactor: Double) -> Void
     var onVerifyIngredients: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
 
@@ -19,6 +19,19 @@ struct RecipeCardView: View {
     @State private var copiedFeedback = false
     @State private var isRefreshingRecipe = false
     @State private var showResetConfirm = false
+    @State private var scaleFactor: Double = 1.0
+
+    private var baseServings: Double? {
+        RecipeScaler.parseBaseServings(from: recipe.yield)
+    }
+
+    private var isScaled: Bool {
+        abs(scaleFactor - 1.0) >= 0.001
+    }
+
+    private var scaledRecipe: RecipeData {
+        RecipeScaler.scale(recipe: recipe, factor: scaleFactor)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -174,7 +187,9 @@ struct RecipeCardView: View {
 
                 HStack(spacing: 10) {
                     if !recipe.instructions.isEmpty {
-                        Button(action: onStartCooking) {
+                        Button {
+                            onStartCooking(scaleFactor)
+                        } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "flame.fill")
                                     .font(.system(size: 14, weight: .semibold))
@@ -202,30 +217,30 @@ struct RecipeCardView: View {
 
                     Menu {
                         Button {
-                            if RecipePDFGenerator.copyPDFToClipboard(for: recipe, item: item) {
+                            if RecipePDFGenerator.copyPDFToClipboard(for: scaledRecipe, item: item) {
                                 triggerCopiedFeedback(message: "Copied Recipe PDF")
                             }
                         } label: {
                             Label("Copy Recipe PDF", systemImage: "doc.richtext")
                         }
                         Button {
-                            RecipePDFGenerator.savePDFWithPanel(for: recipe, item: item)
+                            RecipePDFGenerator.savePDFWithPanel(for: scaledRecipe, item: item)
                         } label: {
                             Label("Save Recipe PDF…", systemImage: "arrow.down.doc")
                         }
                         Button {
-                            RecipePDFGenerator.presentShareSheet(for: recipe, item: item)
+                            RecipePDFGenerator.presentShareSheet(for: scaledRecipe, item: item)
                         } label: {
                             Label("Share Recipe PDF…", systemImage: "square.and.arrow.up")
                         }
                         Divider()
                         Button {
-                            copyToClipboard(recipe.formattedIngredientsPlaintext)
+                            copyToClipboard(scaledRecipe.formattedIngredientsPlaintext)
                         } label: {
                             Label("Copy Ingredients List", systemImage: "list.bullet.clipboard")
                         }
                         Button {
-                            copyToClipboard(recipe.formattedMarkdown)
+                            copyToClipboard(scaledRecipe.formattedMarkdown)
                         } label: {
                             Label("Copy Full Recipe (Markdown)", systemImage: "doc.on.doc")
                         }
@@ -305,11 +320,7 @@ struct RecipeCardView: View {
     // MARK: - Metadata Strip
 
     private var hasMetaStrip: Bool {
-        (recipe.prepTime?.isEmpty == false) ||
-        (recipe.cookTime?.isEmpty == false) ||
-        (recipe.totalTime?.isEmpty == false) ||
-        (recipe.yield?.isEmpty == false) ||
-        !recipe.cookHistory.isEmpty
+        true
     }
 
     private var cookedSummaryValue: String? {
@@ -332,13 +343,14 @@ struct RecipeCardView: View {
             if let total = recipe.totalTime, !total.isEmpty {
                 metaBadge(icon: "hourglass", label: "TOTAL TIME", value: total)
             }
-            if let yld = recipe.yield, !yld.isEmpty {
-                metaBadge(icon: "person.2", label: "YIELD", value: yld)
-            }
             if let cooked = cookedSummaryValue {
                 metaBadge(icon: "checkmark.seal.fill", label: "COOKED", value: cooked)
             }
             Spacer()
+            ServingsScalerControl(
+                baseYield: recipe.yield,
+                scaleFactor: $scaleFactor
+            )
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
@@ -400,7 +412,7 @@ struct RecipeCardView: View {
                 }
             }
 
-            let grouped = groupIngredients(recipe.ingredients)
+            let grouped = groupIngredients(scaledRecipe.ingredients)
             VStack(alignment: .leading, spacing: 12) {
                 ForEach(grouped, id: \.section) { group in
                     VStack(alignment: .leading, spacing: 6) {
@@ -411,7 +423,7 @@ struct RecipeCardView: View {
                                 .padding(.top, 2)
                         }
                         ForEach(Array(group.items.enumerated()), id: \.offset) { idx, ing in
-                            let key = "\(group.section ?? "")-\(idx)-\(ing.text)"
+                            let key = "\(group.section ?? "")-\(idx)"
                             let isChecked = checkedIngredients.contains(key)
                             HStack(alignment: .top, spacing: 10) {
                                 Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
@@ -480,10 +492,10 @@ struct RecipeCardView: View {
             }
 
             VStack(alignment: .leading, spacing: 14) {
-                ForEach(Array(recipe.instructions.enumerated()), id: \.offset) { idx, step in
+                ForEach(Array(scaledRecipe.instructions.enumerated()), id: \.offset) { idx, step in
                     VStack(alignment: .leading, spacing: 6) {
                         if let sec = step.section, !sec.isEmpty,
-                           (idx == 0 || recipe.instructions[idx - 1].section != sec) {
+                           (idx == 0 || scaledRecipe.instructions[idx - 1].section != sec) {
                             Text(sec)
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.orange)
@@ -561,36 +573,7 @@ struct RecipeCardView: View {
                 Spacer()
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(recipe.cookHistory.reversed())) { entry in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.seal.fill")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                            Text(entry.formattedDate)
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            if let stars = entry.formattedStars {
-                                Text(stars)
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                            Spacer()
-                        }
-                        if let note = entry.note, !note.isEmpty {
-                            Text(note)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.leading, 20)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-                }
-            }
+            RecipeCookSummaryPanel(item: item, recipe: recipe, compact: false)
         }
     }
 

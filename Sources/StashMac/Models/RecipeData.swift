@@ -178,6 +178,38 @@ struct RecipeData: Codable, Equatable, Hashable {
 
         return parts.joined(separator: "\n\n")
     }
+
+    /// All cook history entries that have a valid 1–5 star rating.
+    var ratedCookEntries: [RecipeCookEntry] {
+        cookHistory.filter { ($0.rating ?? 0) >= 1 && ($0.rating ?? 0) <= 5 }
+    }
+
+    /// Mean star rating across all rated cook entries, or `nil` if none have been rated yet.
+    var averageRating: Double? {
+        let rated = ratedCookEntries
+        guard !rated.isEmpty else { return nil }
+        let sum = rated.reduce(0) { $0 + ($1.rating ?? 0) }
+        return Double(sum) / Double(rated.count)
+    }
+
+    /// Index in `cookHistory` of the most recent cook entry that is still unrated
+    /// and was logged within `windowHours` (default 72h), for gentle post-meal follow-up.
+    func pendingUnratedRecentCookIndex(
+        referenceDate: Date = Date(),
+        windowHours: Double = 72
+    ) -> Int? {
+        for idx in cookHistory.indices.reversed() {
+            let entry = cookHistory[idx]
+            guard (entry.rating ?? 0) == 0 else { continue }
+            if let cooked = entry.parsedDate {
+                let age = referenceDate.timeIntervalSince(cooked)
+                if age >= -60 && age <= windowHours * 3600 {
+                    return idx
+                }
+            }
+        }
+        return nil
+    }
 }
 
 /// A single logged cooking session for a recipe.

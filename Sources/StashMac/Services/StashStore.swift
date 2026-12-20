@@ -123,6 +123,11 @@ final class StashStore {
     /// non-nil at a time; both nil = nothing selected (empty inbox).
     var inboxSelectedCandidate: FeedCandidate?
     var inboxSelectedResurfaceItem: StashItem?
+    /// Set when the user clicks a post-meal cook rating follow-up notification
+    /// so the detail pane opens the inline rating editor for that cook entry.
+    var pendingRatingItemID: String? = nil
+    var pendingRatingCookAt: String? = nil
+
     /// Currently-focused suggestion in the Trips view. Bound by the
     /// suggestion-card tap; consumed by `TripDetailView` in the
     /// detail column to render the cluster's items as a grid.
@@ -1446,23 +1451,85 @@ final class StashStore {
     }
 
     /// Appends a cook session entry to a recipe's `cookHistory`, saves the updated recipe metadata,
-    /// and tags the item with `#cooked` and `#recipe`.
-    func logRecipeCooked(for itemID: String, recipe: RecipeData, rating: Int? = nil, note: String? = nil) async {
+    /// tags the item with `#cooked` and `#recipe`, and optionally schedules a post-meal follow-up reminder.
+    @discardableResult
+    func logRecipeCooked(
+        for itemID: String,
+        recipe: RecipeData,
+        rating: Int? = nil,
+        note: String? = nil,
+        followUpMinutes: Int? = nil
+    ) async -> String {
         var updatedRecipe = recipe
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
+        let cookedAt = formatter.string(from: Date())
         let cleanRating = (rating ?? 0) >= 1 && (rating ?? 0) <= 5 ? rating : nil
         let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanNote = (trimmedNote?.isEmpty == false) ? trimmedNote : nil
         let entry = RecipeCookEntry(
-            cookedAt: formatter.string(from: Date()),
+            cookedAt: cookedAt,
             rating: cleanRating,
             note: cleanNote
         )
         updatedRecipe.cookHistory.append(entry)
         await saveRecipe(updatedRecipe, for: itemID, extraTags: ["cooked"])
+        if let delay = followUpMinutes, delay > 0 {
+            CookRatingReminderService.scheduleFollowUp(
+                itemID: itemID,
+                recipeTitle: updatedRecipe.title,
+                cookedAt: cookedAt,
+                delayMinutes: delay
+            )
+        }
         await MainActor.run {
-            self.flashMessage = "Logged as cooked ✓"
+            if let delay = followUpMinutes, delay > 0 {
+                self.flashMessage = "Logged as cooked ✓ (rating reminder in \(delay)m)"
+            } else {
+                self.flashMessage = "Logged as cooked ✓"
+            }
+        }
+        return cookedAt
+    }
+
+    /// Updates an existing cook history entry's rating and note, persisting the recipe metadata.
+    func updateCookEntry(
+        at index: Int,
+        for itemID: String,
+        recipe: RecipeData,
+        rating: Int?,
+        note: String?
+    ) async {
+        guard index >= 0 && index < recipe.cookHistory.count else { return }
+        var updatedRecipe = recipe
+        let cleanRating = (rating ?? 0) >= 1 && (rating ?? 0) <= 5 ? rating : nil
+        let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanNote = (trimmedNote?.isEmpty == false) ? trimmedNote : nil
+        let cookedAt = updatedRecipe.cookHistory[index].cookedAt
+        updatedRecipe.cookHistory[index].rating = cleanRating
+        updatedRecipe.cookHistory[index].note = cleanNote
+        await saveRecipe(updatedRecipe, for: itemID)
+        if cleanRating != nil {
+            CookRatingReminderService.cancelFollowUp(itemID: itemID, cookedAt: cookedAt)
+        }
+        await MainActor.run {
+            self.flashMessage = "Cook log updated ✓"
+        }
+    }
+
+    /// Deletes a cook history entry at `index` and persists the updated recipe metadata.
+    func deleteCookEntry(
+        at index: Int,
+        for itemID: String,
+        recipe: RecipeData
+    ) async {
+        guard index >= 0 && index < recipe.cookHistory.count else { return }
+        var updatedRecipe = recipe
+        let removed = updatedRecipe.cookHistory.remove(at: index)
+        CookRatingReminderService.cancelFollowUp(itemID: itemID, cookedAt: removed.cookedAt)
+        await saveRecipe(updatedRecipe, for: itemID)
+        await MainActor.run {
+            self.flashMessage = "Cook log entry removed"
         }
     }
 

@@ -32,6 +32,7 @@ struct ItemDetailView: View {
     @State private var titleDraft = ""
     @State private var showRecipeCardPopover = false
     @State private var showCookingWizard = false
+    @State private var cookingScaleFactor: Double = 1.0
     @State private var showIngredientVerificationWizard = false
     @State private var isExtractingRecipe = false
     @State private var showResetRecipeConfirm = false
@@ -556,13 +557,17 @@ struct ItemDetailView: View {
         }
         .sheet(isPresented: $showCookingWizard) {
             if let recipe = item.recipe {
-                CookingWizardView(recipe: recipe) { rating, note in
+                CookingWizardView(
+                    recipe: recipe,
+                    initialScaleFactor: cookingScaleFactor
+                ) { rating, note, followUpMinutes in
                     Task {
                         await store.logRecipeCooked(
                             for: item.id,
                             recipe: recipe,
                             rating: rating,
-                            note: note
+                            note: note,
+                            followUpMinutes: followUpMinutes
                         )
                     }
                 }
@@ -814,7 +819,8 @@ struct ItemDetailView: View {
                     RecipeCardView(
                         item: item,
                         recipe: recipe,
-                        onStartCooking: {
+                        onStartCooking: { scale in
+                            cookingScaleFactor = scale
                             showRecipeCardPopover = false
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                                 showCookingWizard = true

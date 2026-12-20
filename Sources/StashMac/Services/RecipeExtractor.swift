@@ -30,17 +30,17 @@ enum RecipeExtractor {
     static func extract(html: String, sourceURL: String? = nil) -> RecipeData? {
         // 1. Try JSON-LD (covers ~95% of recipe websites)
         if let recipe = extractJSONLD(from: html, sourceURL: sourceURL) {
-            return enrichIngredientSections(for: recipe, html: html)
+            return enrichMetadata(for: enrichIngredientSections(for: recipe, html: html), html: html)
         }
 
         // 2. Try Microdata / semantic HTML
         if let recipe = extractMicrodata(from: html, sourceURL: sourceURL) {
-            return enrichIngredientSections(for: recipe, html: html)
+            return enrichMetadata(for: enrichIngredientSections(for: recipe, html: html), html: html)
         }
 
         // 3. Try HTML heuristic extraction (WP Recipe Maker, Tasty Recipes, Create)
         if let recipe = extractHeuristics(from: html, sourceURL: sourceURL) {
-            return recipe
+            return enrichMetadata(for: recipe, html: html)
         }
 
         // 4. Try structured plaintext heuristic extraction (on-device NLP/pattern parser)
@@ -155,7 +155,16 @@ enum RecipeExtractor {
             return false
         }
 
-        for line in lines {
+        var lineIdx = 0
+        while lineIdx < lines.count {
+            let line = lines[lineIdx]
+            lineIdx += 1
+
+            // Skip horizontal divider lines (e.g. "----------------" or "- - - - -")
+            if line.range(of: #"^[-_=•·*~\s]{4,}$"#, options: .regularExpression) != nil {
+                continue
+            }
+
             let cleanHeaderCandidate = line.trimmingCharacters(in: CharacterSet(charactersIn: "#*_-•▪◦▢▫: \t"))
             let nsLine = NSRange(line.startIndex..<line.endIndex, in: line)
 
@@ -177,34 +186,68 @@ enum RecipeExtractor {
             }
 
             // Metadata line detection (Prep Time, Cook Time, Total Time, Yield/Servings)
-            let lower = cleanHeaderCandidate.lowercased()
-            if lower.hasPrefix("prep and cook") || lower.hasPrefix("prep & cook") {
-                if let val = extractMetaColonValue(from: line) {
-                    totalTime = val
-                    continue
-                } else {
-                    let rest = cleanHeaderCandidate.replacingOccurrences(of: #"^(?:prep\s*(?:and|&)\s*cook(?:\s+time)?)\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespaces)
-                    if !rest.isEmpty && rest.count <= 32 && rest.contains(where: { $0.isNumber }) {
-                        totalTime = rest.lowercased()
-                        continue
+            // 1. Check multi-column header row paired with values on the next line
+            //    e.g. "PREP TIME    COOK TIME    TOTAL TIME" / "5 MINS    10 MINS    15 MINS"
+            if lineIdx < lines.count,
+               let colLabels = parseMetaColumnLabels(from: line),
+               colLabels.count >= 2,
+               let colValues = parseMetaColumnValues(from: lines[lineIdx], expectedCount: colLabels.count) {
+                for (label, val) in zip(colLabels, colValues) {
+                    applyMetaValue(label: label, value: val, prepTime: &prepTime, cookTime: &cookTime, totalTime: &totalTime, yield: &yield)
+                }
+                lineIdx += 1
+                continue
+            }
+
+            // 2. Check inline multi-field metadata lines separated by "|" or "•"
+            //    e.g. "Prep Time: 5 mins | Cook Time: 10 mins | Total Time: 15 mins"
+            if (line.contains("|") || line.contains("•")) && line.contains(":") {
+                let segments = line
+                    .components(separatedBy: CharacterSet(charactersIn: "|•"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                var matchedAny = false
+                for seg in segments {
+                    if let (label, val) = parseSingleLineMeta(seg) {
+                        applyMetaValue(label: label, value: val, prepTime: &prepTime, cookTime: &cookTime, totalTime: &totalTime, yield: &yield)
+                        matchedAny = true
                     }
                 }
-            } else if lower.hasPrefix("prep time") || lower.hasPrefix("prep:") {
-                if let val = extractMetaColonValue(from: line) { prepTime = val; continue }
-            } else if lower.hasPrefix("cook time") || lower.hasPrefix("cook:") {
-                if let val = extractMetaColonValue(from: line) { cookTime = val; continue }
-            } else if lower.hasPrefix("total time") || lower.hasPrefix("total:") {
-                if let val = extractMetaColonValue(from: line) { totalTime = val; continue }
-            } else if lower.hasPrefix("servings") || lower.hasPrefix("yield") || lower.hasPrefix("serves") || lower.hasPrefix("makes") {
-                if let val = extractMetaColonValue(from: line) {
-                    yield = val
+                if matchedAny { continue }
+            }
+
+            // 3. Single-line "Label: Value" or "Label : Value"
+            if let (label, val) = parseSingleLineMeta(line) {
+                applyMetaValue(label: label, value: val, prepTime: &prepTime, cookTime: &cookTime, totalTime: &totalTime, yield: &yield)
+                continue
+            }
+
+            // 4. Stacked two-line "LABEL\nVALUE" (common in recipe cards & OCR)
+            //    e.g. "PREP TIME\n5 MINS", "COOK TIME\n10 MINS", "TOTAL TIME\n15 MINS", "SERVINGS\n4 SERVINGS"
+            if lineIdx < lines.count,
+               let standaloneLabel = parseStandaloneMetaLabel(cleanHeaderCandidate) {
+                let nextLine = lines[lineIdx].trimmingCharacters(in: CharacterSet(charactersIn: "#*_-•▪◦▢▫: \t"))
+                if isPlausibleMetaValue(nextLine, for: standaloneLabel) {
+                    applyMetaValue(label: standaloneLabel, value: nextLine, prepTime: &prepTime, cookTime: &cookTime, totalTime: &totalTime, yield: &yield)
+                    lineIdx += 1
                     continue
-                } else if currentSection == .preamble && cleanHeaderCandidate.count <= 32 {
-                    let rest = cleanHeaderCandidate.replacingOccurrences(of: #"^(?:servings|yield|serves|makes)\s+"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespaces)
-                    if !rest.isEmpty && rest != cleanHeaderCandidate {
-                        yield = cleanHeaderCandidate.capitalized
-                        continue
-                    }
+                }
+            }
+
+            // 5. Inline uncolonized metadata (e.g. "Prep and cook 30 mins", "Serves 4")
+            let lower = cleanHeaderCandidate.lowercased()
+            if lower.hasPrefix("prep and cook") || lower.hasPrefix("prep & cook") {
+                let rest = cleanHeaderCandidate.replacingOccurrences(of: #"^(?:prep\s*(?:and|&)\s*cook(?:\s+time)?)\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespaces)
+                if !rest.isEmpty && rest.count <= 32 && rest.contains(where: { $0.isNumber }) {
+                    totalTime = normalizeMetaValue(rest)
+                    continue
+                }
+            } else if currentSection == .preamble && cleanHeaderCandidate.count <= 32 &&
+                        (lower.hasPrefix("servings ") || lower.hasPrefix("yield ") || lower.hasPrefix("serves ") || lower.hasPrefix("makes ")) {
+                let rest = cleanHeaderCandidate.replacingOccurrences(of: #"^(?:servings|yield|serves|makes)\s+"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespaces)
+                if !rest.isEmpty && rest != cleanHeaderCandidate && rest.contains(where: { $0.isNumber }) {
+                    yield = normalizeMetaValue(cleanHeaderCandidate)
+                    continue
                 }
             }
 
@@ -471,7 +514,7 @@ enum RecipeExtractor {
         prompt: String
     ) async throws -> String {
         do {
-            return try await postGeminiText(apiKey: apiKey, model: "gemini-2.5-flash-lite", prompt: prompt)
+            return try await postGeminiText(apiKey: apiKey, model: "gemini-3.5-flash-lite", prompt: prompt)
         } catch let err as GeminiProvider.GeminiError {
             if case .http(let status, let body) = err {
                 let lower = body.lowercased()
@@ -480,7 +523,7 @@ enum RecipeExtractor {
                     (status == 503 && (lower.contains("unavailable") || lower.contains("high demand")))
                 if isFailoverCandidate, let paidKey = paidApiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !paidKey.isEmpty {
                     if isFailoverApproved {
-                        return try await postGeminiText(apiKey: paidKey, model: "gemini-2.5-flash-lite", prompt: prompt)
+                        return try await postGeminiText(apiKey: paidKey, model: "gemini-3.5-flash-lite", prompt: prompt)
                     } else {
                         throw GeminiFailoverApprovalRequiredError(operation: "recipe_extract")
                     }
@@ -570,6 +613,209 @@ enum RecipeExtractor {
         let after = line[line.index(after: colonIdx)...]
             .trimmingCharacters(in: CharacterSet(charactersIn: "*_ \t"))
         return after.isEmpty ? nil : after
+    }
+
+    private enum MetaFieldKind {
+        case prepTime
+        case cookTime
+        case totalTime
+        case yield
+    }
+
+    private static func normalizeMetaValue(_ raw: String) -> String {
+        let trimmed = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "*_: \t"))
+        guard !trimmed.isEmpty else { return trimmed }
+        // Convert ALL-CAPS values like "5 MINS" or "4 SERVINGS" into clean lowercase ("5 mins", "4 servings")
+        let letters = trimmed.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+        if !letters.isEmpty && letters.allSatisfy({ CharacterSet.uppercaseLetters.contains($0) }) {
+            return trimmed.lowercased()
+        }
+        return trimmed
+    }
+
+    private static func applyMetaValue(
+        label: MetaFieldKind,
+        value: String,
+        prepTime: inout String?,
+        cookTime: inout String?,
+        totalTime: inout String?,
+        yield: inout String?
+    ) {
+        let cleaned = normalizeMetaValue(value)
+        guard !cleaned.isEmpty else { return }
+        switch label {
+        case .prepTime:
+            if prepTime == nil { prepTime = cleaned }
+        case .cookTime:
+            if cookTime == nil { cookTime = cleaned }
+        case .totalTime:
+            if totalTime == nil { totalTime = cleaned }
+        case .yield:
+            if yield == nil { yield = cleaned }
+        }
+    }
+
+    private static func parseStandaloneMetaLabel(_ candidate: String) -> MetaFieldKind? {
+        let normalized = candidate
+            .lowercased()
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ": \t"))
+        switch normalized {
+        case "prep time", "prep", "preparation time":
+            return .prepTime
+        case "cook time", "cook", "cooking time", "bake time", "active time":
+            return .cookTime
+        case "total time", "total", "prep and cook", "prep & cook", "prep and cook time", "prep & cook time":
+            return .totalTime
+        case "servings", "serving", "serving size", "yield", "yields", "serves", "makes":
+            return .yield
+        default:
+            return nil
+        }
+    }
+
+    private static func parseSingleLineMeta(_ line: String) -> (MetaFieldKind, String)? {
+        guard let colonIdx = line.firstIndex(of: ":") else { return nil }
+        let before = String(line[..<colonIdx])
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#*_-•▪◦▢▫ \t"))
+        guard let kind = parseStandaloneMetaLabel(before) else { return nil }
+        let after = String(line[line.index(after: colonIdx)...])
+            .trimmingCharacters(in: CharacterSet(charactersIn: "*_ \t"))
+        guard !after.isEmpty && isPlausibleMetaValue(after, for: kind) else { return nil }
+        return (kind, after)
+    }
+
+    private static func isPlausibleMetaValue(_ value: String, for kind: MetaFieldKind) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty && trimmed.count <= 40 else { return false }
+        // Must contain a digit (e.g. "5 MINS", "1 hr 15 mins", "4 SERVINGS", "4-6")
+        guard trimmed.contains(where: { $0.isNumber }) else { return false }
+        switch kind {
+        case .prepTime, .cookTime, .totalTime:
+            // Require a duration unit (min/mins/minute/m/hr/hrs/hour/h/sec/day)
+            return trimmed.range(of: #"(?i)\b(?:mins?|minutes?|hrs?|hours?|secs?|seconds?|days?|m|h)\b|\d+\s*[mh]\b"#, options: .regularExpression) != nil
+        case .yield:
+            return true
+        }
+    }
+
+    private static func parseMetaColumnLabels(from line: String) -> [MetaFieldKind]? {
+        let parts = line
+            .replacingOccurrences(of: "|", with: "   ")
+            .replacingOccurrences(of: "\t", with: "   ")
+            .components(separatedBy: "  ")
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "#*_-•▪◦▢▫: \t")) }
+            .filter { !$0.isEmpty }
+        guard parts.count >= 2 && parts.count <= 4 else { return nil }
+        let kinds = parts.compactMap { parseStandaloneMetaLabel($0) }
+        guard kinds.count == parts.count else { return nil }
+        return kinds
+    }
+
+    private static func parseMetaColumnValues(from line: String, expectedCount: Int) -> [String]? {
+        let parts = line
+            .replacingOccurrences(of: "|", with: "   ")
+            .replacingOccurrences(of: "\t", with: "   ")
+            .components(separatedBy: "  ")
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "#*_-•▪◦▢▫: \t")) }
+            .filter { !$0.isEmpty }
+        guard parts.count == expectedCount else { return nil }
+        guard parts.allSatisfy({ $0.count <= 32 && $0.contains(where: { $0.isNumber }) }) else { return nil }
+        return parts
+    }
+
+    /// Backfills missing `yield`, `prepTime`, `cookTime`, or `totalTime` from visible HTML card markup
+    /// (WPRM, Tasty Recipes, Mediavine Create, or stacked/tabular card headers) when JSON-LD / Microdata omitted them.
+    static func enrichMetadata(for recipe: RecipeData, html: String) -> RecipeData {
+        let needYield = (recipe.yield?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let needPrep = (recipe.prepTime?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let needCook = (recipe.cookTime?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let needTotal = (recipe.totalTime?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        guard needYield || needPrep || needCook || needTotal else { return recipe }
+
+        var foundYield: String? = nil
+        var foundPrep: String? = nil
+        var foundCook: String? = nil
+        var foundTotal: String? = nil
+
+        // 1. Check structured plugin DOM classes first (WPRM, Tasty Recipes, Mediavine Create)
+        if needYield {
+            let yieldPattern = #"class=[\"'][^\"']*(?:wprm-recipe-servings-container|wprm-recipe-servings|tasty-recipes-yield|mv-create-yield)[^\"']*[\"'][^>]*>(.*?)</(?:div|span|p|dd)>"#
+            if let raw = firstRegexMatch(pattern: yieldPattern, in: html) {
+                let cleaned = cleanText(raw).replacingOccurrences(of: #"(?i)^(?:servings|yield)\s*:?\s*"#, with: "", options: .regularExpression)
+                if isPlausibleMetaValue(cleaned, for: .yield) {
+                    foundYield = normalizeMetaValue(cleaned)
+                }
+            }
+        }
+        if needPrep {
+            let prepPattern = #"class=[\"'][^\"']*(?:wprm-recipe-prep-time-container|wprm-recipe-prep_time|tasty-recipes-prep-time|mv-create-time-prep)[^\"']*[\"'][^>]*>(.*?)</(?:div|span|p|dd)>"#
+            if let raw = firstRegexMatch(pattern: prepPattern, in: html) {
+                let cleaned = cleanText(raw).replacingOccurrences(of: #"(?i)^(?:prep(?:\s+time)?)\s*:?\s*"#, with: "", options: .regularExpression)
+                if isPlausibleMetaValue(cleaned, for: .prepTime) {
+                    foundPrep = normalizeMetaValue(cleaned)
+                }
+            }
+        }
+        if needCook {
+            let cookPattern = #"class=[\"'][^\"']*(?:wprm-recipe-cook-time-container|wprm-recipe-cook_time|tasty-recipes-cook-time|mv-create-time-active)[^\"']*[\"'][^>]*>(.*?)</(?:div|span|p|dd)>"#
+            if let raw = firstRegexMatch(pattern: cookPattern, in: html) {
+                let cleaned = cleanText(raw).replacingOccurrences(of: #"(?i)^(?:cook(?:\s+time)?|active(?:\s+time)?)\s*:?\s*"#, with: "", options: .regularExpression)
+                if isPlausibleMetaValue(cleaned, for: .cookTime) {
+                    foundCook = normalizeMetaValue(cleaned)
+                }
+            }
+        }
+        if needTotal {
+            let totalPattern = #"class=[\"'][^\"']*(?:wprm-recipe-total-time-container|wprm-recipe-total_time|tasty-recipes-total-time|mv-create-time-total)[^\"']*[\"'][^>]*>(.*?)</(?:div|span|p|dd)>"#
+            if let raw = firstRegexMatch(pattern: totalPattern, in: html) {
+                let cleaned = cleanText(raw).replacingOccurrences(of: #"(?i)^(?:total(?:\s+time)?)\s*:?\s*"#, with: "", options: .regularExpression)
+                if isPlausibleMetaValue(cleaned, for: .totalTime) {
+                    foundTotal = normalizeMetaValue(cleaned)
+                }
+            }
+        }
+
+        // 2. Fall back to scanning stripped visible HTML text (handles custom theme cards like
+        //    "SERVINGS : 4 SERVINGS" + stacked "PREP TIME / 5 MINS / COOK TIME / 10 MINS / TOTAL TIME / 15 MINS")
+        if (needYield && foundYield == nil) || (needPrep && foundPrep == nil) || (needCook && foundCook == nil) || (needTotal && foundTotal == nil) {
+            let stripped = html
+                .replacingOccurrences(of: "<script[^>]*>.*?</script>", with: "\n", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: "<style[^>]*>.*?</style>", with: "\n", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: "</?(?:br|p|div|li|h[1-6]|tr|td|th|dt|dd|span|strong|b|label)[^>]*>", with: "\n", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+            let strippedLines = unescapeHTML(stripped)
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+
+            var i = 0
+            while i < strippedLines.count {
+                let line = strippedLines[i]
+                i += 1
+                if let (kind, val) = parseSingleLineMeta(line) {
+                    applyMetaValue(label: kind, value: val, prepTime: &foundPrep, cookTime: &foundCook, totalTime: &foundTotal, yield: &foundYield)
+                    continue
+                }
+                let cleanedLabel = line.trimmingCharacters(in: CharacterSet(charactersIn: "#*_-•▪◦▢▫: \t"))
+                if i < strippedLines.count, let kind = parseStandaloneMetaLabel(cleanedLabel) {
+                    let nextVal = strippedLines[i].trimmingCharacters(in: CharacterSet(charactersIn: "#*_-•▪◦▢▫: \t"))
+                    if isPlausibleMetaValue(nextVal, for: kind) {
+                        applyMetaValue(label: kind, value: nextVal, prepTime: &foundPrep, cookTime: &foundCook, totalTime: &foundTotal, yield: &foundYield)
+                        i += 1
+                    }
+                }
+            }
+        }
+
+        var updated = recipe
+        if needYield, let y = foundYield { updated.yield = y }
+        if needPrep, let p = foundPrep { updated.prepTime = p }
+        if needCook, let c = foundCook { updated.cookTime = c }
+        if needTotal, let t = foundTotal { updated.totalTime = t }
+        return updated
     }
 
     // MARK: - JSON-LD Extraction
@@ -1045,16 +1291,163 @@ enum RecipeExtractor {
             return recipe
         }
         let domItems = extractDOMIngredientGroups(from: html)
-        guard domItems.contains(where: { !($0.section ?? "").isEmpty }) else {
-            return recipe
+        let enriched: [RecipeIngredient]
+        if domItems.contains(where: { !($0.section ?? "").isEmpty }) {
+            enriched = applyDOMIngredientSections(to: recipe.ingredients, domItems: domItems)
+        } else {
+            enriched = extractAnchoredDOMIngredientSections(for: recipe.ingredients, html: html)
         }
-        let enriched = applyDOMIngredientSections(to: recipe.ingredients, domItems: domItems)
         guard enriched.contains(where: { !($0.section ?? "").isEmpty }) else {
             return recipe
         }
         var updated = recipe
         updated.ingredients = enriched
         return updated
+    }
+
+    /// Generic fallback for custom recipe sites (not using WPRM / Tasty / Mediavine / `.recipe-ingredients`)
+    /// that group ingredients under headings in arbitrary containers or checklist labels. Anchors directly
+    /// on the known JSON-LD ingredient texts in document order and only applies when >= 2 distinct section
+    /// headers are found interspersed with the matched ingredients.
+    private static func extractAnchoredDOMIngredientSections(
+        for ingredients: [RecipeIngredient],
+        html: String
+    ) -> [RecipeIngredient] {
+        guard ingredients.count >= 2, !html.isEmpty else { return ingredients }
+
+        let cleanedHTML = html.replacingOccurrences(
+            of: #"<(?:script|style|svg|noscript)\b[^>]*>.*?</(?:script|style|svg|noscript)>"#,
+            with: " ",
+            options: [.regularExpression, .caseInsensitive]
+        )
+
+        enum TokenKind: Int {
+            case heading = 0
+            case item = 1
+        }
+        var events: [(location: Int, kind: TokenKind, text: String)] = []
+        let nsRange = NSRange(cleanedHTML.startIndex..<cleanedHTML.endIndex, in: cleanedHTML)
+
+        let headingPatterns: [(pattern: String, group: Int, rejectNestedBlocks: Bool)] = [
+            (#"<h([2-6])[^>]*>(.*?)</h\1>"#, 2, false),
+            (#"<p[^>]*>\s*<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>\s*</p>"#, 1, false),
+            (#"<(?:div|p|span)[^>]*class=[\"'][^\"']*(?:heading|header|title|group[-_]?name|subheading|section[-_]?label|section[-_]?name)[^\"']*[\"'][^>]*>(.*?)</(?:div|p|span)>"#, 1, true)
+        ]
+        let nestedBlockRe = try? NSRegularExpression(
+            pattern: #"<(?:div|ul|ol|li|section|article|table|tr|td|form|nav|header|footer|h[1-6])\b"#,
+            options: [.caseInsensitive]
+        )
+
+        for spec in headingPatterns {
+            guard let re = try? NSRegularExpression(pattern: spec.pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
+                continue
+            }
+            for m in re.matches(in: cleanedHTML, range: nsRange) {
+                guard m.numberOfRanges > spec.group, let r = Range(m.range(at: spec.group), in: cleanedHTML) else {
+                    continue
+                }
+                let inner = String(cleanedHTML[r])
+                if spec.rejectNestedBlocks, let nestedBlockRe {
+                    let innerRange = NSRange(inner.startIndex..<inner.endIndex, in: inner)
+                    if nestedBlockRe.firstMatch(in: inner, range: innerRange) != nil {
+                        continue
+                    }
+                }
+                if let name = cleanDOMSectionHeader(inner) {
+                    events.append((m.range.location, .heading, name))
+                }
+            }
+        }
+
+        var seenItemLocations: Set<Int> = []
+        let itemPatterns = [
+            #"<li[^>]*>(.*?)</li>"#,
+            #"<label[^>]*>(.*?)</label>"#,
+            #"<(?:p|div|span)[^>]*>([^<]*(?:<(?:b|strong|i|em|sup|sub|small|a|span)\b[^>]*>[^<]*</(?:b|strong|i|em|sup|sub|small|a|span)>[^<]*)*)</(?:p|div|span)>"#
+        ]
+        for pattern in itemPatterns {
+            guard let re = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
+                continue
+            }
+            for m in re.matches(in: cleanedHTML, range: nsRange) {
+                guard !seenItemLocations.contains(m.range.location),
+                      m.numberOfRanges > 1,
+                      let r = Range(m.range(at: 1), in: cleanedHTML) else {
+                    continue
+                }
+                let text = cleanText(String(cleanedHTML[r]))
+                guard !text.isEmpty, text.count <= 260 else { continue }
+                seenItemLocations.insert(m.range.location)
+                events.append((m.range.location, .item, text))
+            }
+        }
+
+        guard !events.isEmpty else { return ingredients }
+        events.sort {
+            if $0.location != $1.location { return $0.location < $1.location }
+            return $0.kind.rawValue < $1.kind.rawValue
+        }
+
+        let ingWords = ingredients.map { normalizedMatchWords($0.text) }
+        let eventWords: [Set<String>] = events.map { ev in
+            ev.kind == .item ? normalizedMatchWords(ev.text) : []
+        }
+
+        var matchedEventIdx = Array(repeating: -1, count: ingredients.count)
+        var matchedCount = 0
+        var cursor = 0
+        for i in 0..<ingredients.count {
+            guard !ingWords[i].isEmpty else { continue }
+            for j in cursor..<events.count {
+                guard events[j].kind == .item else { continue }
+                if wordOverlapScore(ingWords[i], eventWords[j]) >= 0.5 {
+                    matchedEventIdx[i] = j
+                    matchedCount += 1
+                    cursor = j + 1
+                    break
+                }
+            }
+        }
+
+        guard matchedCount >= 2, Double(matchedCount) / Double(ingredients.count) >= 0.6 else {
+            return ingredients
+        }
+
+        var assigned: [String?] = Array(repeating: nil, count: ingredients.count)
+        var prevMatchEvent = -1
+        var currentSection: String? = nil
+        for i in 0..<ingredients.count {
+            let evIdx = matchedEventIdx[i]
+            guard evIdx >= 0 else { continue }
+            let scanStart = prevMatchEvent < 0 ? max(0, evIdx - 12) : (prevMatchEvent + 1)
+            if scanStart < evIdx {
+                for k in stride(from: evIdx - 1, through: scanStart, by: -1) {
+                    if events[k].kind == .heading {
+                        currentSection = events[k].text
+                        break
+                    }
+                }
+            }
+            assigned[i] = currentSection
+            prevMatchEvent = evIdx
+        }
+
+        for i in 0..<assigned.count where assigned[i] == nil {
+            if i > 0, let prev = assigned[i - 1] {
+                assigned[i] = prev
+            } else if i + 1 < assigned.count, let next = assigned[i + 1] {
+                assigned[i] = next
+            }
+        }
+
+        let distinctSections = Set(assigned.compactMap { $0 }.filter { !$0.isEmpty })
+        guard distinctSections.count >= 2 else {
+            return ingredients
+        }
+
+        return ingredients.enumerated().map { idx, ing in
+            RecipeIngredient(text: ing.text, section: assigned[idx])
+        }
     }
 
     /// Extracts `(text, section)` pairs from common recipe plugin DOM structures:
@@ -1270,7 +1663,12 @@ enum RecipeExtractor {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, cleaned.count <= 65 else { return nil }
         let lower = cleaned.lowercased()
-        if lower == "ingredients" || lower == "ingredient" || lower == "shopping list" {
+        let ignored: Set<String> = [
+            "ingredients", "ingredient", "shopping list", "gather as you go",
+            "instructions", "directions", "method", "preparation", "steps",
+            "notes", "nutrition", "equipment", "tools", "servings", "yield"
+        ]
+        if ignored.contains(lower) {
             return nil
         }
         return cleaned

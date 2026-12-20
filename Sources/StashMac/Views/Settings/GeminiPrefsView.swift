@@ -670,7 +670,7 @@ private struct GeminiDaemonConfigSection: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Global Fallback Models").font(.caption).foregroundStyle(.secondary)
                     ModelAutocompleteField(
-                        placeholder: "e.g. gemini-4-hydrogen, gemini-3.5-flash, gemini-3.1-flash-lite, gemini-2.5-flash-lite",
+                        placeholder: "e.g. gemini-4-hydrogen, gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite",
                         text: $modelsInput,
                         isMultiValue: true,
                         providerID: prefs.activeID

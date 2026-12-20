@@ -173,12 +173,38 @@ func reapPredictivePanels() {
     }
 }
 
+/// Window / delegate class-name fragments belonging to AppKit/ViewBridge remote
+/// view services (e.g. NSOpenPanel, NSSavePanel, Share sheets, Quick Look
+/// rendezvous windows). Replacing `window.delegate` on these breaks ViewBridge's
+/// `-[NSRendezvousWindowRemoteViewDelegate disengageFromWindow]` assertion on
+/// dealloc and crashes the process via `_HIE_Crash`.
+private let excludedInterceptorClassFragments: [String] = [
+    "Rendezvous",
+    "RemoteView",
+    "ViewBridge",
+    "NSVB",
+    "ServiceView",
+]
+
 /// Install (or replace) the interceptor on a window. Idempotent —
 /// safe to call repeatedly when SwiftUI re-assigns the delegate.
 @MainActor
 func installFieldEditorInterceptor(on window: NSWindow) {
-    let key = ObjectIdentifier(window)
+    if window is NSOpenPanel || window is NSSavePanel {
+        return
+    }
+    let windowClassName = NSStringFromClass(type(of: window))
+    if excludedInterceptorClassFragments.contains(where: { windowClassName.contains($0) }) {
+        return
+    }
     let currentDelegate = window.delegate as? NSObject
+    if let currentDelegate {
+        let delegateClassName = NSStringFromClass(type(of: currentDelegate))
+        if excludedInterceptorClassFragments.contains(where: { delegateClassName.contains($0) }) {
+            return
+        }
+    }
+    let key = ObjectIdentifier(window)
     // If we've already wrapped this window's current delegate, leave it
     // alone. Detect by checking whether the current delegate IS our
     // interceptor for this window.

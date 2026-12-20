@@ -61,10 +61,20 @@ struct MediaSection: View {
                 EmptyView()
 
             case .thumbnailOnly:
-                ThumbnailTile(
-                    item: item,
-                    importDialogPresented: $importDialogPresented
-                )
+                if let recipe = item.recipe {
+                    HStack(alignment: .top, spacing: 14) {
+                        ThumbnailTile(
+                            item: item,
+                            importDialogPresented: $importDialogPresented
+                        )
+                        RecipeCookSummaryPanel(item: item, recipe: recipe, compact: true)
+                    }
+                } else {
+                    ThumbnailTile(
+                        item: item,
+                        importDialogPresented: $importDialogPresented
+                    )
+                }
 
             case .embed(let url):
                 EmbedPlayer(embedURL: url)

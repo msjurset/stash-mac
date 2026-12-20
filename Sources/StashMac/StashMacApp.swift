@@ -3,7 +3,7 @@ import Quartz
 import SwiftUI
 import UserNotifications
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private let servicesProvider = ServicesProvider()
     private var fieldEditorObservers: [NSObjectProtocol] = []
     private var eventMonitor: Any?
@@ -114,7 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.servicesProvider = servicesProvider
         NSUpdateDynamicServices()
-        UNUserNotificationCenter.current().requestAuthorization(
+        let notifCenter = UNUserNotificationCenter.current()
+        notifCenter.delegate = self
+        notifCenter.requestAuthorization(
             options: [.alert, .sound]
         ) { _, _ in }
 
@@ -191,6 +193,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let info = response.notification.request.content.userInfo
+        if (info[CookRatingReminderService.kindKey] as? String) == CookRatingReminderService.kindValue,
+           let itemID = info[CookRatingReminderService.itemIDKey] as? String {
+            let cookedAt = info[CookRatingReminderService.cookedAtKey] as? String
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                var payload: [String: Any] = [CookRatingReminderService.itemIDKey: itemID]
+                if let cookedAt {
+                    payload[CookRatingReminderService.cookedAtKey] = cookedAt
+                }
+                NotificationCenter.default.post(
+                    name: .stashOpenCookRatingFollowUp,
+                    object: nil,
+                    userInfo: payload
+                )
+            }
+        }
+        completionHandler()
+    }
+
     deinit {
         for token in fieldEditorObservers {
             NotificationCenter.default.removeObserver(token)
@@ -232,6 +267,13 @@ struct StashMacApp: App {
                     .environment(helpModel)
                     .preferredColorScheme(appTheme.colorScheme)
                     .disabled(helpModel.isActive)
+                    .onReceive(NotificationCenter.default.publisher(for: .stashOpenCookRatingFollowUp)) { note in
+                        guard let itemID = note.userInfo?[CookRatingReminderService.itemIDKey] as? String else { return }
+                        let cookedAt = note.userInfo?[CookRatingReminderService.cookedAtKey] as? String
+                        store.pendingRatingItemID = itemID
+                        store.pendingRatingCookAt = cookedAt
+                        store.selectedItemID = itemID
+                    }
                 
                 // 3. The Help Overlay - covers everything including the toolbar
                 if helpModel.isActive {
