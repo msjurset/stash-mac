@@ -591,6 +591,27 @@ struct ItemDetailView: View {
                 }
             }
         }
+        .onAppear {
+            if store.pendingVerifyItemID == item.id && item.recipe != nil {
+                store.pendingVerifyItemID = nil
+                showRecipeCardPopover = false
+                showIngredientVerificationWizard = true
+            }
+        }
+        .onChange(of: store.pendingVerifyItemID) { _, pendingID in
+            if pendingID == item.id && item.recipe != nil {
+                store.pendingVerifyItemID = nil
+                showRecipeCardPopover = false
+                showIngredientVerificationWizard = true
+            }
+        }
+        .onChange(of: item.id) { _, newID in
+            if store.pendingVerifyItemID == newID && item.recipe != nil {
+                store.pendingVerifyItemID = nil
+                showRecipeCardPopover = false
+                showIngredientVerificationWizard = true
+            }
+        }
         .dropDestination(for: String.self) { items, _ in
             let rawIds = items.flatMap { $0.split(separator: ",").map(String.init) }
             let filteredIds = rawIds.filter { id in

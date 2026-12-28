@@ -421,10 +421,17 @@ struct CookingWizardView: View {
                     }
                     .padding(14)
                 }
+                .onAppear {
+                    if let firstIdx = activeMatchedIngredientIndices.min() {
+                        DispatchQueue.main.async {
+                            ingProxy.scrollTo("ing-\(firstIdx)", anchor: .top)
+                        }
+                    }
+                }
                 .onChange(of: currentStepIndex) { _, _ in
                     if let firstIdx = activeMatchedIngredientIndices.min() {
                         withAnimation(.easeInOut(duration: 0.25)) {
-                            ingProxy.scrollTo("ing-\(firstIdx)", anchor: .center)
+                            ingProxy.scrollTo("ing-\(firstIdx)", anchor: .top)
                         }
                     }
                 }

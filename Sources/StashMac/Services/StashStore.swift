@@ -127,6 +127,10 @@ final class StashStore {
     /// so the detail pane opens the inline rating editor for that cook entry.
     var pendingRatingItemID: String? = nil
     var pendingRatingCookAt: String? = nil
+    /// Set when the user clicks the Verified/Unverified badge in the list or grid
+    /// so `ItemDetailView` opens the Verification Wizard reliably even when
+    /// switching selection from another item.
+    var pendingVerifyItemID: String? = nil
 
     /// Currently-focused suggestion in the Trips view. Bound by the
     /// suggestion-card tap; consumed by `TripDetailView` in the
@@ -899,6 +903,7 @@ final class StashStore {
                 // 1. Essential: Fetch items immediately for responsiveness
                 items = try await fetchFilteredItems()
                 applySortMode()
+                publishWidgetSnapshotIfUnfiltered()
                 
                 // 2. Secondary: Fetch lookups concurrently in background
                 Task {
@@ -946,6 +951,16 @@ final class StashStore {
 
     private var refreshTask: Task<Void, Never>?
 
+    /// Writes the compact desktop widget snapshot (`~/.stash/widget-snapshot.json`)
+    /// whenever the store holds the unfiltered item list (or uses the cached unfiltered
+    /// slice), and notifies WidgetKit to reload timelines.
+    func publishWidgetSnapshotIfUnfiltered() {
+        let isUnfiltered = searchQuery.isEmpty && filterTags.isEmpty && filterCollection == nil && filterType == nil && navigation != .archive
+        let source = isUnfiltered ? items : (itemsCache[nil] ?? items)
+        guard !source.isEmpty else { return }
+        WidgetSnapshotWriter.write(allItems: source, resurfaceItems: resurfaceItems)
+    }
+
     func refresh() {
         guard !disableCLIFetch else { return }
         itemsCache.removeAll()
@@ -958,6 +973,7 @@ final class StashStore {
                 guard !Task.isCancelled else { return }
                 items = fetched
                 applySortMode()
+                publishWidgetSnapshotIfUnfiltered()
             } catch {
                 guard !Task.isCancelled else { return }
                 self.error = error.localizedDescription
@@ -3293,6 +3309,7 @@ final class StashStore {
                 self.feedCandidates = try await cands
                 self.queueItems     = pickQueueSlice(try await queueAll)
                 self.resurfaceItems = try await picks
+                publishWidgetSnapshotIfUnfiltered()
             } catch {
                 self.error = error.localizedDescription
             }

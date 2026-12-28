@@ -73,6 +73,7 @@ enum RecipeExtractor {
             case preamble
             case ingredients
             case instructions
+            case nutrition
             case notes
         }
 
@@ -87,6 +88,7 @@ enum RecipeExtractor {
         var totalTime: String? = nil
         var ingredients: [RecipeIngredient] = []
         var instructionStrings: [(title: String?, text: String, section: String?)] = []
+        var nutritionLines: [String] = []
 
         let ingHeaderRegex = try? NSRegularExpression(
             pattern: #"^(?:#+\s*|\*\*|__)?(?:ingredients(?:\s*(?:\([^)]*\)|for\b[^:]*|-.*))?|what you(?:'ll)? need(?:\s*\([^)]*\))?|shopping list(?:\s*\([^)]*\))?)(?:\*\*|__)?\s*:?\s*$"#,
@@ -96,8 +98,12 @@ enum RecipeExtractor {
             pattern: #"^(?:#+\s*|\*\*|__)?(?:(?:quick|easy|simple|step-by-step)\s+)?(?:instructions|directions|method|preparation|steps|procedure|how to make(?:\s+[^:]*)?)(?:\s*\([^)]*\))?(?:\*\*|__)?\s*:?\s*$"#,
             options: .caseInsensitive
         )
+        let nutritionHeaderRegex = try? NSRegularExpression(
+            pattern: #"^(?:#+\s*|\*\*|__)?nutrition(?:\s+(?:facts|info(?:rmation)?|per\s+serving))?(?:\*\*|__)?\s*:?(?:\s+(.*))?$"#,
+            options: .caseInsensitive
+        )
         let stopHeaderRegex = try? NSRegularExpression(
-            pattern: #"^(?:#+\s*|\*\*|__)?(?:notes|recipe notes|chef'?s notes|nutrition(?:\s+facts|\s+info(?:rmation)?)?|serving ideas|serving suggestions|ways to serve|to serve|tips(?:\s*(?:and|&|/)\s*variations)?|variations|substitutions|storage|make[- ]ahead|close\s*/\s*call to action|call to action|video|comments|leave a (?:reply|comment)|did you make this)(?:\*\*|__)?\s*:?\s*$"#,
+            pattern: #"^(?:#+\s*|\*\*|__)?(?:notes|recipe notes|chef'?s notes|serving ideas|serving suggestions|ways to serve|to serve|tips(?:\s*(?:and|&|/)\s*variations)?|variations|substitutions|storage|make[- ]ahead|close\s*/\s*call to action|call to action|video|comments|leave a (?:reply|comment)|did you make this)(?:\*\*|__)?\s*:?\s*$"#,
             options: .caseInsensitive
         )
         let numberedStepRegex = try? NSRegularExpression(
@@ -176,6 +182,17 @@ enum RecipeExtractor {
             if let r = instHeaderRegex, r.firstMatch(in: line, range: nsLine) != nil {
                 currentSection = .instructions
                 currentSubSection = nil
+                continue
+            }
+            if let r = nutritionHeaderRegex, let m = r.firstMatch(in: line, range: nsLine) {
+                currentSection = .nutrition
+                currentSubSection = nil
+                if m.numberOfRanges > 1, let restR = Range(m.range(at: 1), in: line) {
+                    let rest = String(line[restR]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rest.isEmpty {
+                        nutritionLines.append(rest)
+                    }
+                }
                 continue
             }
             if let r = stopHeaderRegex, r.firstMatch(in: line, range: nsLine) != nil {
@@ -332,6 +349,8 @@ enum RecipeExtractor {
                     let split = splitStepTitleAndText(stepText)
                     instructionStrings.append((title: split.title, text: split.text, section: currentSubSection))
                 }
+            case .nutrition:
+                nutritionLines.append(line)
             case .notes:
                 break
             }
@@ -414,6 +433,8 @@ enum RecipeExtractor {
         }
         let desc = descriptionLines.isEmpty ? nil : descriptionLines.joined(separator: " ")
 
+        let parsedNutrition = parseNutritionMap(from: nutritionLines)
+
         return RecipeData(
             title: finalTitle,
             description: desc,
@@ -428,7 +449,7 @@ enum RecipeExtractor {
             cuisine: nil,
             ingredients: ingredients,
             instructions: instructions,
-            nutrition: nil
+            nutrition: parsedNutrition.isEmpty ? nil : parsedNutrition
         )
     }
 
@@ -463,8 +484,10 @@ enum RecipeExtractor {
           ],
           "instructions": [
             {"step_number": 1, "title": "Mix dry ingredients", "text": "Whisk together the flour and salt.", "section": null}
-          ]
+          ],
+          "nutrition": {"calories": "420 kcal", "protein": "28g", "carbs": "35g", "fat": "18g"}
         }
+        Omit or set "nutrition" to null if no nutrition facts appear in the source text.
 
         SOURCE TEXT:
         \(cappedInput)
@@ -733,7 +756,8 @@ enum RecipeExtractor {
         let needPrep = (recipe.prepTime?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let needCook = (recipe.cookTime?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let needTotal = (recipe.totalTime?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        guard needYield || needPrep || needCook || needTotal else { return recipe }
+        let needNutrition = (recipe.nutrition?.isEmpty ?? true)
+        guard needYield || needPrep || needCook || needTotal || needNutrition else { return recipe }
 
         var foundYield: String? = nil
         var foundPrep: String? = nil
@@ -815,7 +839,137 @@ enum RecipeExtractor {
         if needPrep, let p = foundPrep { updated.prepTime = p }
         if needCook, let c = foundCook { updated.cookTime = c }
         if needTotal, let t = foundTotal { updated.totalTime = t }
+        if needNutrition, let nut = extractNutritionFromHTML(html), !nut.isEmpty {
+            updated.nutrition = nut
+        }
         return updated
+    }
+
+    /// Parses key-value nutrition facts (calories, protein, carbs, fat, sat fat, fiber, sugar,
+    /// sodium, cholesterol, serving size) from plaintext/OCR lines or stripped HTML blocks.
+    static func parseNutritionMap(from lines: [String]) -> [String: String] {
+        guard !lines.isEmpty else { return [:] }
+        var map: [String: String] = [:]
+
+        let keyAliases: [(pattern: String, canonical: String)] = [
+            (#"(?:total\s+)?calories?"#, "calories"),
+            (#"protein"#, "protein"),
+            (#"(?:total\s+)?carb(?:ohydrate)?s?"#, "carbs"),
+            (#"saturated\s+fat|sat\.?\s*fat"#, "sat fat"),
+            (#"(?:total\s+)?fat"#, "fat"),
+            (#"(?:dietary\s+)?fiber"#, "fiber"),
+            (#"(?:total\s+)?sugars?"#, "sugar"),
+            (#"sodium"#, "sodium"),
+            (#"cholesterol"#, "cholesterol"),
+            (#"serving\s+size"#, "serving size")
+        ]
+
+        // Split multi-field lines on pipes/bullets/semicolons or commas between metrics.
+        var segments: [String] = []
+        for raw in lines {
+            let cleaned = raw
+                .replacingOccurrences(of: #"^[-*•▪◦]\s*"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty { continue }
+            let parts = cleaned.components(separatedBy: CharacterSet(charactersIn: "|•·;"))
+            for p in parts {
+                let sub = p.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !sub.isEmpty { segments.append(sub) }
+            }
+        }
+
+        // Also handle standalone "Label" followed by value on the next line (common in HTML tables/cards).
+        var idx = 0
+        while idx < segments.count {
+            let seg = segments[idx]
+            idx += 1
+
+            var matchedInline = false
+            for (pat, canonical) in keyAliases {
+                if map[canonical] != nil { continue }
+                let valuePattern = canonical == "serving size"
+                    ? #"(?i)\b(?:\#(pat))\s*[:\-]?\s*([0-9][^,;|\n]{0,28})"#
+                    : #"(?i)\b(?:\#(pat))\s*[:\-]?\s*(\d+(?:\.\d+)?\s*(?:k?cal|calories?|mg|mcg|g|%)?)"#
+                if let re = try? NSRegularExpression(pattern: valuePattern),
+                   let m = re.firstMatch(in: seg, range: NSRange(seg.startIndex..<seg.endIndex, in: seg)),
+                   m.numberOfRanges > 1,
+                   let r = Range(m.range(at: 1), in: seg) {
+                    let val = String(seg[r]).trimmingCharacters(in: CharacterSet(charactersIn: " ,.;:-"))
+                    if !val.isEmpty {
+                        map[canonical] = val
+                        matchedInline = true
+                    }
+                }
+            }
+
+            if !matchedInline && idx < segments.count {
+                let labelNorm = seg.trimmingCharacters(in: CharacterSet(charactersIn: ": -•*")).lowercased()
+                let nextVal = segments[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                if nextVal.count <= 24 && nextVal.contains(where: { $0.isNumber }) {
+                    for (pat, canonical) in keyAliases where map[canonical] == nil {
+                        if labelNorm.range(of: #"^(?:\#(pat))$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                            map[canonical] = nextVal
+                            idx += 1
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        return map
+    }
+
+    /// Backfills nutrition facts from common recipe plugin HTML containers or a visible Nutrition
+    /// section when Schema.org JSON-LD omitted `nutrition`.
+    static func extractNutritionFromHTML(_ html: String) -> [String: String]? {
+        let containerPatterns = [
+            #"<div[^>]*class=[\"'][^\"']*wprm-nutrition-label[^\"']*[\"'][^>]*>"#,
+            #"<div[^>]*class=[\"'][^\"']*wprm-recipe-nutrition[^\"']*[\"'][^>]*>"#,
+            #"<div[^>]*class=[\"'][^\"']*tasty-recipes?-nutrition[^\"']*[\"'][^>]*>"#,
+            #"<div[^>]*class=[\"'][^\"']*mv-create-nutrition[^\"']*[\"'][^>]*>"#,
+            #"<div[^>]*class=[\"'][^\"']*recipe-nutrition[^\"']*[\"'][^>]*>"#,
+            #"<div[^>]*class=[\"'][^\"']*nutrition-(?:facts|info|card|panel)[^\"']*[\"'][^>]*>"#
+        ]
+        for pat in containerPatterns {
+            if let block = extractBalancedDivBlock(matchingOpeningPattern: pat, in: html) {
+                let text = block
+                    .replacingOccurrences(of: "<(?:br|p|div|li|tr|td|th|dt|dd|span)[^>]*>", with: "\n", options: [.regularExpression, .caseInsensitive])
+                    .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+                let lines = unescapeHTML(text)
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                let parsed = parseNutritionMap(from: lines)
+                if parsed.count >= 2 || parsed["calories"] != nil {
+                    return parsed
+                }
+            }
+        }
+
+        // Generic fallback: look for a Nutrition heading in the stripped HTML and parse the next ~20 lines.
+        let stripped = html
+            .replacingOccurrences(of: "<script[^>]*>.*?</script>", with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "<style[^>]*>.*?</style>", with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "<(?:br|p|div|li|h[1-6]|tr|td|th|dt|dd)[^>]*>", with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        let lines = unescapeHTML(stripped)
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        for (idx, line) in lines.enumerated() {
+            let lower = line.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ": -•*"))
+            if lower == "nutrition" || lower == "nutrition facts" || lower == "nutrition information" || lower == "nutrition per serving" {
+                let windowEnd = min(lines.count, idx + 24)
+                let slice = Array(lines[(idx + 1)..<windowEnd])
+                let parsed = parseNutritionMap(from: slice)
+                if parsed.count >= 2 || parsed["calories"] != nil {
+                    return parsed
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - JSON-LD Extraction
@@ -1041,6 +1195,11 @@ enum RecipeExtractor {
                 if let val = nutDict[schemaKey] as? String {
                     let cleaned = cleanText(val)
                     if !cleaned.isEmpty { map[label] = cleaned }
+                } else if let num = nutDict[schemaKey] as? NSNumber {
+                    let formatted = num.doubleValue.truncatingRemainder(dividingBy: 1) == 0
+                        ? "\(num.intValue)"
+                        : String(format: "%.1f", num.doubleValue)
+                    map[label] = formatted
                 }
             }
             if !map.isEmpty { nutrition = map }

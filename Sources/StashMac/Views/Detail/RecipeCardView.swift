@@ -492,14 +492,55 @@ struct RecipeCardView: View {
             }
 
             VStack(alignment: .leading, spacing: 14) {
-                ForEach(Array(scaledRecipe.instructions.enumerated()), id: \.offset) { idx, step in
+                let steps = scaledRecipe.instructions
+                ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                    let rawTitle = step.displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let prevTitle = idx > 0 ? steps[idx - 1].displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+                    let nextTitle = idx + 1 < steps.count ? steps[idx + 1].displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+
+                    // If multiple consecutive steps share the same title (mirroring ingredient section headers),
+                    // show it ONCE as a group header above the steps instead of repeating it bold on every step.
+                    let isRepeatedTitleGroup: Bool = {
+                        guard let t = rawTitle, !t.isEmpty else { return false }
+                        let matchesPrev = prevTitle?.caseInsensitiveCompare(t) == .orderedSame
+                        let matchesNext = nextTitle?.caseInsensitiveCompare(t) == .orderedSame
+                        return matchesPrev || matchesNext
+                    }()
+
+                    let effectiveSection: String? = {
+                        if let sec = step.section?.trimmingCharacters(in: .whitespacesAndNewlines), !sec.isEmpty {
+                            return sec
+                        }
+                        return isRepeatedTitleGroup ? rawTitle : nil
+                    }()
+                    let prevEffectiveSection: String? = {
+                        guard idx > 0 else { return nil }
+                        if let sec = steps[idx - 1].section?.trimmingCharacters(in: .whitespacesAndNewlines), !sec.isEmpty {
+                            return sec
+                        }
+                        if let pt = prevTitle, !pt.isEmpty {
+                            let prevPrev = idx > 1 ? steps[idx - 2].displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+                            let matchesPrevPrev = prevPrev?.caseInsensitiveCompare(pt) == .orderedSame
+                            let matchesCur = rawTitle?.caseInsensitiveCompare(pt) == .orderedSame
+                            if matchesPrevPrev || matchesCur { return pt }
+                        }
+                        return nil
+                    }()
+
+                    let showInlineTitle: Bool = {
+                        guard let t = rawTitle, !t.isEmpty else { return false }
+                        if isRepeatedTitleGroup { return false }
+                        if let sec = effectiveSection, sec.caseInsensitiveCompare(t) == .orderedSame { return false }
+                        return true
+                    }()
+
                     VStack(alignment: .leading, spacing: 6) {
-                        if let sec = step.section, !sec.isEmpty,
-                           (idx == 0 || scaledRecipe.instructions[idx - 1].section != sec) {
-                            Text(sec)
+                        if let sec = effectiveSection, !sec.isEmpty,
+                           (idx == 0 || prevEffectiveSection?.caseInsensitiveCompare(sec) != .orderedSame) {
+                            Text(sec.uppercased())
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.orange)
-                                .padding(.top, 4)
+                                .padding(.top, idx == 0 ? 0 : 6)
                         }
 
                         HStack(alignment: .top, spacing: 12) {
@@ -510,7 +551,7 @@ struct RecipeCardView: View {
                                 .background(Color.orange.opacity(0.14), in: Circle())
 
                             VStack(alignment: .leading, spacing: 4) {
-                                if let title = step.displayTitle, !title.isEmpty {
+                                if showInlineTitle, let title = rawTitle {
                                     Text(title)
                                         .font(.system(size: 16, weight: .semibold))
                                         .foregroundStyle(.primary)

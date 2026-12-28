@@ -21,6 +21,7 @@ Stash organizes your library into a three-pane native macOS workbench:
 | `⌘K` | Open the **Quick Search** command palette from anywhere in the app |
 | `⌘F` | Focus the inline tokenized search bar in the item list |
 | `A` / `⌘N` | Open the **Add Item** sheet (`URL`, `Snippet`, or `File`) |
+| `⌘⇧U` | Open **Fetch Files via URL** to batch-capture images, files, and detected recipes |
 | `⌘[` / `⌘]` | Navigate **Back** and **Forward** through selection history |
 | `⌘R` | Refresh items, tags, collections, and feed candidates |
 | `⌘⇧/` (`⌘?`) | Toggle interactive **Contextual Help** badges across the UI |
@@ -37,7 +38,7 @@ Stash supports six ways to bring items into your library:
 
 1. **Add Sheet (`A` or `⌘N`)** — Choose **URL**, **Snippet**, or **File**, assign initial tags (`MultiTagField` with Stash-model auto-suggest) and a collection, and optionally attach notes.
 2. **Drag and Drop** — Drag files, images, PDFs, audio/video files, `.eml` messages, or URLs from Finder, Safari, or Mail directly onto the item list, onto a **Collection** row in the sidebar (to capture and file in one motion), or onto a **Tag** row in the sidebar.
-3. **Fetch Media from URL (`link.badge.plus` Toolbar Button)** — Paste any webpage URL to discover and batch-capture embedded images, videos, or documents on that page.
+3. **Fetch Files via URL (`⌘⇧U` or `File → Fetch Files via URL…`)** — Paste any webpage or direct-file URL to preview live 36×36pt image thumbnails (click any thumbnail for a spring-animated enlarged popover; click on or outside to dismiss), batch-select images or files, and automatically detect structured **Recipe Cards** on recipe pages so you can stash clean recipes alongside or cross-linked with page media.
 4. **macOS Services & Share Sheet** — Highlight text or a URL in any app and trigger **Stash Selection** from the macOS Services menu or Share menu.
 5. **Browser Bookmark & History Importers** — Use **File → Import Browser Bookmarks…** or **File → Import Browser History…** to bulk-import from Safari, Chrome, Arc, Brave, or Firefox with automatic deduplication.
 6. **Watched RSS/Atom Feeds** — Subscribe to feeds in the **Inbox** and press `S` on any candidate to stash it into your permanent library.
@@ -188,12 +189,56 @@ Selecting any item opens the **Item Detail Inspector**, which adapts to the item
   - **Speech EQ** and per-channel gain alignment
 - **Interactive Hero Thumbnail**: Drag a replacement image onto the thumbnail block, paste an image URL, pick from alternate page candidates, or click `↻` to re-fetch.
 - **GPS Location & EXIF**: View camera/lens metadata and click the coordinate pill to open an interactive **Apple Maps** popover or jump to Maps.app.
+- **Nature Atlas**: For identified mushrooms, plants, trees, birds, insects, and wildlife, open the **Nature Atlas** sheet to inspect an interactive biogeographic range map, 12-month seasonality scrubber, safety/edibility badges, and morphological breakdown.
 - **Archive Tree Preview**: Selecting a `.zip` or `.tar.gz` file renders its internal directory hierarchy inline without extracting to disk.
 - **Provenance Activity Timeline**: Expand the **Activity** section at the bottom of the inspector to see the complete lifecycle of the item—when it was captured, which Capture Rules fired, and every tag or collection change.
 
 ---
 
-## 9. Vim Mode & Slash Commands in Notes
+## 9. Recipes, Verification Wizard & Cooking Assistant
+
+Stash turns recipe webpages, Markdown notes, and captured cookbook photos into uniform, clutter-free recipe cards and guides you through kitchen execution.
+
+### Zero-Cost Multi-Tier Extraction
+
+- **Web & Plugin Parsers**: Automatically extracts structured recipes from **Schema.org JSON-LD**, **Microdata**, and WordPress recipe plugins (**WP Recipe Maker**, **Tasty Recipes**, and **Mediavine Create**), stripping out blog preambles, stories, and ads at zero token cost.
+- **Plaintext & Cookbook OCR**: Uses on-device heuristics to parse recipes from plain text, Notes, and printed cookbook or magazine photo captures (`Extract Recipe`), normalizing fractions cleanly.
+- **Optional AI Fallback**: For unstructured notes or legacy pages without structured markup, trigger AI extraction manually with your configured provider.
+
+### Uniform Recipe Card & Servings Scaler
+
+- **Metadata & Interactive Checklist**: Displays prep, cook, and total time badges alongside a tap-to-check **Ingredients** list grouped by section, numbered instruction cards, and nutrition pills.
+- **Servings Scaler**: Scale recipes dynamically in the Recipe Card or Cooking Assistant—adjusting both ingredient measurements and inline step quantities automatically.
+- **Cook Log, PDF Export & Refresh**: Review past cooking dates, ratings, and notes in the **Cook Log**, copy/save/share a formatted **Recipe PDF**, or choose **Re-extract Recipe (Keep Edits)** vs. **Reset from Original Source** from the card menu.
+
+### Side-by-Side Recipe Verification Wizard
+
+Click the **Verified** / **Unverified** badge in item list rows, grid tiles, or the Recipe Card header to compare extracted ingredients and steps side-by-side against the zoomable source photo scan or live webpage—supporting live fraction auto-formatting, double-click inline editing, row merging, and drag-to-reorder.
+
+### Counter-Friendly Cooking Assistant (`Start Cooking`)
+
+Click **Start Cooking** on any Recipe Card to launch the full-screen Cooking Assistant modal:
+
+- **Display Sleep Prevention & High-Contrast Layout**: Keeps your Mac awake on the kitchen counter with large typography readable from across the counter.
+- **Smart "Need Now" Ingredients Sidebar**: Pins the ingredients checklist on the left and automatically highlights and scrolls to the ingredients referenced by the active step.
+- **Voice Read-Aloud & Post-Meal Rating**: Toggle spoken step narration, and log a `#cooked` session on the final step with star ratings, tasting notes, and optional 30m–2h post-meal rating reminder notifications.
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Space` | Advance to the next step |
+| `⇧Space` / `←` / `↑` | Return to the previous step |
+| `→` / `↓` | Advance to the next step |
+| `S` | Toggle spoken narration for the current step |
+| `F` | Maximize or restore the Cooking Assistant window |
+| `Esc` | Exit an active text field, or close the Cooking Assistant |
+
+### Live Phone & Tablet Handoff (`Send to Tablet`)
+
+Use **Send to Tablet** in the Recipe Card header to beam any recipe directly to a paired Android phone or kitchen tablet via `stash serve` live SSE streaming, a scannable QR code, or a Home Assistant push notification (or run `stash cook <id>` in the terminal TUI).
+
+---
+
+## 10. Vim Mode & Slash Commands in Notes
 
 The **Notes** editor in the Item Detail pane and the **YAML Code Editor** in Capture Rules both support optional **Vim modal editing** and **live `/` slash commands** (configurable in **Settings → Appearance**):
 
@@ -208,7 +253,7 @@ The **Notes** editor in the Item Detail pane and the **YAML Code Editor** in Cap
 
 ---
 
-## 10. Library Maintenance: Duplicates, Health Check & Stats
+## 11. Library Maintenance: Duplicates, Health Check & Stats
 
 - **Duplicates (`Tools → Duplicates`)**: Scans your library for exact SHA-256 hash matches, canonicalized URL collisions, and near-duplicate titles. Select any group to **Merge Items**—combining all tags, collections, links, and notes into the survivor item cleanly.
 - **Health Check (`Tools → Health Check`)**: Verifies SQLite FTS5 integrity, checks for missing filestore blobs or orphaned thumbnails, and offers 1-click **Repair**.

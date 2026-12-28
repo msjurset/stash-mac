@@ -274,6 +274,50 @@ struct StashMacApp: App {
                         store.pendingRatingCookAt = cookedAt
                         store.selectedItemID = itemID
                     }
+                    .onOpenURL { url in
+                        guard url.scheme?.lowercased() == "stash" else { return }
+                        NSApp.activate(ignoringOtherApps: true)
+                        let host = (url.host ?? "").lowercased()
+                        let pathParts = url.pathComponents.filter { $0 != "/" }
+                        switch host {
+                        case "item":
+                            if let id = pathParts.first, !id.isEmpty {
+                                store.filterType = nil
+                                store.filterTags.removeAll()
+                                store.filterCollection = nil
+                                store.searchQuery = ""
+                                store.navigation = .allItems
+                                store.selectedItems = [id]
+                                store.selectedItemID = id
+                            }
+                        case "search":
+                            store.navigation = .allItems
+                            GlobalSearchController.shared.configure(store: store, aiPrefs: aiPrefs, helpModel: helpModel)
+                            GlobalSearchController.shared.toggle()
+                        case "section":
+                            let sec = pathParts.first?.lowercased() ?? ""
+                            switch sec {
+                            case "later":
+                                store.navigation = .inbox
+                            case "favorites":
+                                store.navigation = .starred
+                            case "recipes":
+                                store.navigation = .allItems
+                                store.filterType = nil
+                                store.filterCollection = nil
+                                store.filterTags = ["recipe"]
+                            case "inbox", "resurface":
+                                store.navigation = .inbox
+                            default:
+                                store.navigation = .allItems
+                                store.filterType = nil
+                                store.filterTags.removeAll()
+                                store.filterCollection = nil
+                            }
+                        default:
+                            break
+                        }
+                    }
                 
                 // 3. The Help Overlay - covers everything including the toolbar
                 if helpModel.isActive {

@@ -44,34 +44,29 @@ struct ItemTile: View {
             .overlay(
                 Group {
                     if let recipe = item.recipe {
-                        Image(systemName: recipe.isVerified ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(recipe.isVerified ? Color.green : Color.orange)
-                            .padding(5)
-                            .background(.black.opacity(0.6), in: Circle())
-                            .padding(6)
-                            .contentShape(Circle())
-                            .onHover { hovering in
-                                if hovering {
-                                    NSCursor.pointingHand.push()
-                                } else {
-                                    NSCursor.pop()
-                                }
+                        Button {
+                            store.selectedItems = [item.id]
+                            store.selectedItemID = item.id
+                            store.pendingVerifyItemID = item.id
+                        } label: {
+                            Image(systemName: recipe.isVerified ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(recipe.isVerified ? Color.green : Color.orange)
+                                .padding(5)
+                                .background(.black.opacity(0.6), in: Circle())
+                                .padding(6)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .onHover { hovering in
+                            if hovering {
+                                NSCursor.pointingHand.push()
+                            } else {
+                                NSCursor.pop()
                             }
-                            .highPriorityGesture(
-                                TapGesture().onEnded {
-                                    store.selectedItems = [item.id]
-                                    store.selectedItemID = item.id
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                                        NotificationCenter.default.post(
-                                            name: .stashOpenVerifyIngredients,
-                                            object: nil,
-                                            userInfo: ["itemID": item.id]
-                                        )
-                                    }
-                                }
-                            )
-                            .help(recipe.isVerified ? "Ingredients verified — click to open Verification Wizard" : "Ingredients unverified — click to open Verification Wizard")
+                        }
+                        .help(recipe.isVerified ? "Ingredients verified — click to open Verification Wizard" : "Ingredients unverified — click to open Verification Wizard")
                     }
                 },
                 alignment: .topTrailing

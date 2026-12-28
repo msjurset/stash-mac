@@ -22,6 +22,15 @@ let package = Package(
                 .enableUpcomingFeature("BareSlashRegexLiterals"),
             ]
         ),
+        .executableTarget(
+            name: "StashWidgets",
+            path: "Sources/StashWidgets",
+            exclude: ["Info.plist", "StashWidgets.entitlements"],
+            linkerSettings: [
+                .linkedFramework("WidgetKit"),
+                .linkedFramework("SwiftUI"),
+            ]
+        ),
         .testTarget(
             name: "StashMacTests",
             dependencies: ["StashMac"],

@@ -1,5 +1,6 @@
 APP_NAME := Stash
 BUNDLE := $(APP_NAME).app
+WIDGET_APPEX := $(BUNDLE)/Contents/PlugIns/StashWidgets.appex
 INSTALL_DIR := /Applications
 SIGN_IDENTITY := Stash Dev
 
@@ -14,18 +15,21 @@ build:
 rebuild: clean build
 
 bundle: build icon
-	@mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources
+	@mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources $(WIDGET_APPEX)/Contents/MacOS
 	command cp .build/release/StashMac $(BUNDLE)/Contents/MacOS/$(APP_NAME)
 	command cp AppIcon.icns $(BUNDLE)/Contents/Resources/AppIcon.icns
 	command cp Info.plist $(BUNDLE)/Contents/Info.plist
+	command cp .build/release/StashWidgets $(WIDGET_APPEX)/Contents/MacOS/StashWidgets
+	command cp Sources/StashWidgets/Info.plist $(WIDGET_APPEX)/Contents/Info.plist
 	xcrun actool Sources/StashMac/Resources/Assets.xcassets \
 		--compile $(BUNDLE)/Contents/Resources \
 		--platform macosx \
 		--minimum-deployment-target 15.0 \
 		--output-format human-readable-text >/dev/null
 	@if security find-identity -v -p codesigning 2>/dev/null | grep -q "$(SIGN_IDENTITY)"; then \
+		codesign --force --options runtime --entitlements Sources/StashWidgets/StashWidgets.entitlements --sign "$(SIGN_IDENTITY)" $(WIDGET_APPEX); \
 		codesign --force --sign "$(SIGN_IDENTITY)" $(BUNDLE); \
-		echo "Signed with $(SIGN_IDENTITY)"; \
+		echo "Signed $(BUNDLE) and StashWidgets.appex with $(SIGN_IDENTITY)"; \
 	else \
 		echo "Warning: no '$(SIGN_IDENTITY)' certificate — run 'make cert' to create one"; \
 	fi
@@ -60,6 +64,9 @@ deploy: bundle
 		-e 'current application'\''s NSWorkspace'\''s sharedWorkspace()'\''s setIcon:iconImage forFile:"$(INSTALL_DIR)/$(BUNDLE)" options:0'
 	@killall Dock 2>/dev/null || true
 	@/System/Library/CoreServices/pbs -update 2>/dev/null || true
+	@/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$(INSTALL_DIR)/$(BUNDLE)" 2>/dev/null || true
+	@pluginkit -a "$(INSTALL_DIR)/$(WIDGET_APPEX)" 2>/dev/null || true
+	@pluginkit -e use -i com.msjurset.stash-mac.widgets 2>/dev/null || true
 	@echo "Deployed to $(INSTALL_DIR)/$(BUNDLE)"
 	open $(INSTALL_DIR)/$(BUNDLE)
 
