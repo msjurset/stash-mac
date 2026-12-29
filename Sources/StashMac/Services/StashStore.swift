@@ -2157,19 +2157,17 @@ final class StashStore {
             ThumbnailCache.shared.invalidate(path: url.path)
         }
         _ = try await ThumbnailService.shared.generate(for: item)
+        markThumbnailUpdated(itemID: item.id)
         loadAll()
     }
 
     /// Set the thumbnail from a user-chosen local file.
     func setThumbnail(itemID: String, fileURL: URL) {
-        if let item = itemsByID[itemID],
-           let rel = item.thumbnailPath,
-           let url = FilePathResolver.resolveRelative(rel) {
-            ThumbnailCache.shared.invalidate(path: url.path)
-        }
+        invalidateCachedThumbnail(itemID: itemID)
         Task {
             do {
-                _ = try await ThumbnailService.shared.setFromFile(fileURL, for: itemID)
+                let rel = try await ThumbnailService.shared.setFromFile(fileURL, for: itemID)
+                markThumbnailUpdated(itemID: itemID, writtenPath: rel)
                 loadAll()
             } catch {
                 self.error = error.localizedDescription
@@ -2179,14 +2177,11 @@ final class StashStore {
 
     /// Set the thumbnail from a remote image URL.
     func setThumbnail(itemID: String, imageURL: URL) {
-        if let item = itemsByID[itemID],
-           let rel = item.thumbnailPath,
-           let url = FilePathResolver.resolveRelative(rel) {
-            ThumbnailCache.shared.invalidate(path: url.path)
-        }
+        invalidateCachedThumbnail(itemID: itemID)
         Task {
             do {
-                _ = try await ThumbnailService.shared.setFromImageURL(imageURL, for: itemID)
+                let rel = try await ThumbnailService.shared.setFromImageURL(imageURL, for: itemID)
+                markThumbnailUpdated(itemID: itemID, writtenPath: rel)
                 loadAll()
             } catch {
                 self.error = error.localizedDescription
@@ -2195,14 +2190,33 @@ final class StashStore {
     }
 
     func clearThumbnail(itemID: String) {
+        invalidateCachedThumbnail(itemID: itemID)
         Task {
             do {
                 try await ThumbnailService.shared.clear(itemID: itemID)
+                markThumbnailUpdated(itemID: itemID)
                 loadAll()
             } catch {
                 self.error = error.localizedDescription
             }
         }
+    }
+
+    private func invalidateCachedThumbnail(itemID: String, writtenPath: String? = nil) {
+        if let item = itemsByID[itemID],
+           let rel = item.thumbnailPath,
+           let url = FilePathResolver.resolveRelative(rel) {
+            ThumbnailCache.shared.invalidate(path: url.path)
+        }
+        if let writtenPath,
+           let url = FilePathResolver.resolveRelative(writtenPath) {
+            ThumbnailCache.shared.invalidate(path: url.path)
+        }
+    }
+
+    private func markThumbnailUpdated(itemID: String, writtenPath: String? = nil) {
+        invalidateCachedThumbnail(itemID: itemID, writtenPath: writtenPath)
+        thumbnailVersions[itemID, default: 0] += 1
     }
 
     /// Import a thumbnail by fetching a URL (defaults to item.url).
@@ -2235,6 +2249,7 @@ final class StashStore {
 
         do {
             _ = try await cli.thumbnailImport(id: itemID, from: from)
+            markThumbnailUpdated(itemID: itemID)
             loadAll()
         } catch let error as CLIError {
             // Fallback chain when the CLI scrape fails:
@@ -3496,6 +3511,10 @@ final class StashStore {
     /// IDs currently generating thumbnails. Drives a spinner overlay on
     /// their grid/list tiles.
     var generatingThumbnailIDs: Set<String> = []
+    /// Per-item monotonic counter bumped whenever a thumbnail is replaced,
+    /// imported, generated, or cleared. Forces `ThumbnailTile` to reload even
+    /// when the new thumbnail overwrites the exact same relative file path.
+    var thumbnailVersions: [String: Int] = [:]
 
     /// Set when the most-recent identify call exhausted its retry
     /// budget AND was due to a transient/recoverable cause (model

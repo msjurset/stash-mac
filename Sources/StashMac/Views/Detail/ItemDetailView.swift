@@ -538,9 +538,11 @@ struct ItemDetailView: View {
                     Label("Edit", systemImage: "pencil")
                 }
                 .keyboardShortcut("e", modifiers: .command)
+                let multiCount = (store.selectedItems.count > 1 && store.selectedItems.contains(item.id)) ? store.selectedItems.count : 0
                 Button { showDeleteConfirm = true } label: {
-                    Label("Delete", systemImage: "trash")
+                    Label(multiCount > 1 ? "Delete \(multiCount) Items" : "Delete", systemImage: "trash")
                 }
+                .help(multiCount > 1 ? "Delete \(multiCount) selected items" : "Delete item")
                 .keyboardShortcut(.delete, modifiers: .command)
             }
         }
@@ -621,9 +623,19 @@ struct ItemDetailView: View {
             store.linkItems(from: item.id, to: droppedID)
             return true
         }
-        .confirmationDialog("Delete \"\(item.title)\"?", isPresented: $showDeleteConfirm) {
-            Button("Delete", role: .destructive) {
-                store.deleteItem(id: item.id)
+        .confirmationDialog(
+            (store.selectedItems.count > 1 && store.selectedItems.contains(item.id))
+                ? "Delete \(store.selectedItems.count) selected items?"
+                : "Delete \"\(item.title)\"?",
+            isPresented: $showDeleteConfirm
+        ) {
+            let isMulti = store.selectedItems.count > 1 && store.selectedItems.contains(item.id)
+            Button(isMulti ? "Delete \(store.selectedItems.count) Items" : "Delete", role: .destructive) {
+                if isMulti {
+                    store.deleteItems(ids: Array(store.selectedItems))
+                } else {
+                    store.deleteItem(id: item.id)
+                }
             }
         } message: {
             Text("This action cannot be undone.")

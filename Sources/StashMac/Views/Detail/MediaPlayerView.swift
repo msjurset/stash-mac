@@ -51,6 +51,7 @@ struct MediaSection: View {
     @Environment(StashStore.self) private var store
 
     @State private var importDialogPresented = false
+    @State private var cropTargetImage: NSImage? = nil
     @State private var videoActivated = false
 
     var body: some View {
@@ -65,14 +66,16 @@ struct MediaSection: View {
                     HStack(alignment: .top, spacing: 14) {
                         ThumbnailTile(
                             item: item,
-                            importDialogPresented: $importDialogPresented
+                            importDialogPresented: $importDialogPresented,
+                            onEditCrop: { img in cropTargetImage = img }
                         )
                         RecipeCookSummaryPanel(item: item, recipe: recipe, compact: true)
                     }
                 } else {
                     ThumbnailTile(
                         item: item,
-                        importDialogPresented: $importDialogPresented
+                        importDialogPresented: $importDialogPresented,
+                        onEditCrop: { img in cropTargetImage = img }
                     )
                 }
 
@@ -83,7 +86,8 @@ struct MediaSection: View {
                 HStack(alignment: .center, spacing: 12) {
                     ThumbnailTile(
                         item: item,
-                        importDialogPresented: $importDialogPresented
+                        importDialogPresented: $importDialogPresented,
+                        onEditCrop: { img in cropTargetImage = img }
                     )
                     DirectMediaPlayer(
                         url: url,
@@ -110,14 +114,39 @@ struct MediaSection: View {
                     ThumbnailTile(
                         item: item,
                         importDialogPresented: $importDialogPresented,
+                        onEditCrop: { img in cropTargetImage = img },
                         onPlay: { videoActivated = true }
                     )
                 }
             }
         }
         .sheet(isPresented: $importDialogPresented) {
-            ThumbnailImportSheet(item: item) { sourceURL in
-                store.importThumbnail(itemID: item.id, from: sourceURL)
+            ThumbnailImportSheet(
+                item: item,
+                onSelectFile: { fileURL in
+                    store.setThumbnail(itemID: item.id, fileURL: fileURL)
+                },
+                onSelectImageForCrop: { image in
+                    cropTargetImage = image
+                },
+                onFallbackImportURL: { sourceURL in
+                    store.importThumbnail(itemID: item.id, from: sourceURL)
+                }
+            )
+        }
+        .sheet(isPresented: Binding(
+            get: { cropTargetImage != nil },
+            set: { if !$0 { cropTargetImage = nil } }
+        )) {
+            if let img = cropTargetImage {
+                ThumbnailCropSheet(
+                    title: "Crop Thumbnail",
+                    image: img,
+                    onSave: { fileURL in
+                        cropTargetImage = nil
+                        store.setThumbnail(itemID: item.id, fileURL: fileURL)
+                    }
+                )
             }
         }
     }

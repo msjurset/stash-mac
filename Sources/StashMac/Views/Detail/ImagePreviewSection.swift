@@ -15,6 +15,7 @@ struct ImagePreviewSection: View {
     var allURLs: [URL] = []
     @State private var image: NSImage?
     @State private var loadCompleted = false
+    @State private var anchorBox = PreviewAnchorBox()
 
     var body: some View {
         Group {
@@ -24,11 +25,16 @@ struct ImagePreviewSection: View {
                     .aspectRatio(contentMode: .fit)
                     .frame(maxWidth: 500, maxHeight: 400)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .background(PreviewScreenFrameAnchor(box: anchorBox))
                     .contentShape(RoundedRectangle(cornerRadius: 6))
                     .onTapGesture {
                         let urls = allURLs.isEmpty ? [fileURL] : allURLs
                         let index = urls.firstIndex(of: fileURL) ?? 0
-                        ImagePreviewPresenter.present(urls: urls, initialIndex: index)
+                        ImagePreviewPresenter.present(
+                            urls: urls,
+                            initialIndex: index,
+                            sourceRect: anchorBox.screenRect()
+                        )
                     }
                     .onHover { hovering in
                         if hovering {

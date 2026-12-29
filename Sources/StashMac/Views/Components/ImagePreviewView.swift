@@ -1,5 +1,36 @@
 import SwiftUI
 import AppKit
+import ImageIO
+
+/// Weak holder for an `NSView` so SwiftUI views can query their exact
+/// screen-coordinate frame (`NSRect`, bottom-left origin) on tap without
+/// triggering layout loops.
+final class PreviewAnchorBox {
+    weak var view: NSView?
+
+    func screenRect() -> NSRect? {
+        guard let view, let window = view.window else { return nil }
+        let inWindow = view.convert(view.bounds, to: nil)
+        return window.convertToScreen(inWindow)
+    }
+}
+
+/// Zero-size invisible `NSView` background that records itself in `box`
+/// so click handlers can animate `ImagePreviewPresenter` from the exact
+/// thumbnail frame on screen.
+struct PreviewScreenFrameAnchor: NSViewRepresentable {
+    let box: PreviewAnchorBox
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        box.view = v
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        box.view = nsView
+    }
+}
 
 /// Full-window image viewer presented as a borderless NSPanel rather
 /// than a SwiftUI sheet. The panel auto-closes when it loses key focus,
@@ -22,15 +53,50 @@ enum ImagePreviewPresenter {
     private static var current: KeyableBorderlessPanel?
     private static var resignObserver: NSObjectProtocol?
 
-    static func present(urls: [URL], initialIndex: Int = 0) {
+    static func present(urls: [URL], initialIndex: Int = 0, sourceRect: NSRect? = nil) {
         // If something's already open, dismiss it first so we don't
         // stack windows on rapid double-clicks.
         dismiss()
 
+        let screen = screenFor(sourceRect: sourceRect)
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1400, height: 900)
+        let targetSize = preferredPanelSize(
+            for: urls.indices.contains(initialIndex) ? urls[initialIndex] : urls.first,
+            in: visible.size
+        )
+        let targetFrame = NSRect(
+            x: (visible.minX + (visible.width - targetSize.width) / 2).rounded(),
+            y: (visible.minY + (visible.height - targetSize.height) / 2).rounded(),
+            width: targetSize.width.rounded(),
+            height: targetSize.height.rounded()
+        )
+
         let view = ImagePreviewView(urls: urls, initialIndex: initialIndex, onDismiss: dismiss)
         let host = NSHostingController(rootView: view)
-        let panel = KeyableBorderlessPanel(contentViewController: host)
-        panel.styleMask = [.borderless, .resizable]
+        host.sizingOptions = []
+
+        let startFrame: NSRect = {
+            if let sourceRect, sourceRect.width > 4, sourceRect.height > 4 {
+                return sourceRect
+            }
+            let scale: CGFloat = 0.92
+            let w = targetFrame.width * scale
+            let h = targetFrame.height * scale
+            return NSRect(
+                x: targetFrame.midX - w / 2,
+                y: targetFrame.midY - h / 2,
+                width: w,
+                height: h
+            )
+        }()
+
+        let panel = KeyableBorderlessPanel(
+            contentRect: startFrame,
+            styleMask: [.borderless, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.contentViewController = host
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
@@ -39,6 +105,8 @@ enum ImagePreviewPresenter {
         panel.contentView?.wantsLayer = true
         panel.contentView?.layer?.cornerRadius = 12
         panel.contentView?.layer?.masksToBounds = true
+        panel.setFrame(startFrame, display: false)
+        panel.alphaValue = sourceRect != nil ? 0.25 : 0.0
 
         // Auto-dismiss when the user clicks outside the panel: macOS
         // sends `didResignKey` to the panel as soon as another window
@@ -64,8 +132,14 @@ enum ImagePreviewPresenter {
         }
 
         current = panel
-        panel.center()
         panel.makeKeyAndOrderFront(nil)
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = sourceRect != nil ? 0.24 : 0.18
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            panel.animator().setFrame(targetFrame, display: true)
+            panel.animator().alphaValue = 1.0
+        }
 
         // Ensure the panel is actually key and its content is focused
         // so arrow keys work immediately without a click.
@@ -75,6 +149,47 @@ enum ImagePreviewPresenter {
                 panel.makeFirstResponder(contentView)
             }
         }
+    }
+
+    private static func screenFor(sourceRect: NSRect?) -> NSScreen? {
+        if let sourceRect {
+            let center = NSPoint(x: sourceRect.midX, y: sourceRect.midY)
+            if let hit = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+                return hit
+            }
+        }
+        return NSApp.keyWindow?.screen ?? NSScreen.main
+    }
+
+    private static func preferredPanelSize(for url: URL?, in visible: CGSize) -> CGSize {
+        let maxW = visible.width * 0.85
+        let maxH = visible.height * 0.85
+        let minW: CGFloat = 640
+        let minH: CGFloat = 480
+
+        guard let url, let imgSize = fastImageDimensions(at: url), imgSize.width > 0, imgSize.height > 0 else {
+            return CGSize(width: min(960, maxW), height: min(720, maxH))
+        }
+
+        // Fit image preserving aspect ratio inside max bounds, scaling up gently if very small.
+        let scale = min(maxW / imgSize.width, maxH / imgSize.height, 1.0)
+        let w = max(min(imgSize.width * scale, maxW), min(minW, maxW))
+        let h = max(min(imgSize.height * scale, maxH), min(minH, maxH))
+        return CGSize(width: w, height: h)
+    }
+
+    private static func fastImageDimensions(at url: URL) -> CGSize? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? CGFloat,
+              let h = props[kCGImagePropertyPixelHeight] as? CGFloat else {
+            return nil
+        }
+        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+        if (5...8).contains(orientation) {
+            return CGSize(width: h, height: w)
+        }
+        return CGSize(width: w, height: h)
     }
 
     static func dismiss() {
@@ -168,8 +283,7 @@ struct ImagePreviewView: View {
     private let zoomedScale: CGFloat = 2.5
 
     var body: some View {
-        let target = sheetSize()
-        return GeometryReader { geo in
+        GeometryReader { geo in
             // Backdrop owns the gestures so that clicking the dark
             // letterbox area around the image dismisses too. The Image
             // itself sits on top with hit-testing off — gestures fall
@@ -235,7 +349,7 @@ struct ImagePreviewView: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .onExitCommand { dismiss() }
         }
-        .frame(width: target.width, height: target.height)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             currentIndex = initialIndex
             load()
